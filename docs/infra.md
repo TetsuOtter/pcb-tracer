@@ -78,7 +78,7 @@ GitHub → Settings → Developer settings → OAuth Apps → New OAuth App。
 | 項目 | 値 |
 |---|---|
 | Application name | pcb-tracer |
-| Homepage URL | `https://pcb-tracer.<あなたのサブドメイン>.workers.dev`（カスタムドメインを使うならそれ） |
+| Homepage URL | `https://app.<アカウントのサブドメイン>.workers.dev`（`app` は `wrangler.jsonc` の `name`。本番は `https://app.pcb-tracer.workers.dev`。カスタムドメインを使うならそれ） |
 | Authorization callback URL | 上と同じオリジン + `/auth/callback` |
 
 作ったら Client ID を控え、Generate a new client secret で secret を作って控える。
@@ -146,7 +146,7 @@ main に push する。初回は plan に D1 と写真のバケットの作成�
 
 初回の apply は、D1 `pcb-tracer` と写真のバケット `pcb-tracer-photos` を作る。D1 の ID はコミットしない：`deploy` が名前から Cloudflare の API で引き、その場で `wrangler.jsonc` の `database_id` を書き換えてから migration とデプロイを行う（コミットされている値はローカル開発用の仮の値）。D1 と写真のバケットは `prevent_destroy` なので、Terraform からは消せない（消すなら設定から外してから）。
 
-ログに出る `https://pcb-tracer.<サブドメイン>.workers.dev` を開き、GitHub でログインできることを確かめる。OAuth App の URL を仮にしていたら、ここで直す。
+ログに出る `https://app.<サブドメイン>.workers.dev` を開き、GitHub でログインできることを確かめる。OAuth App の URL を仮にしていたら、ここで直す。
 
 ### 6. 手元で infra/ を変えるとき
 

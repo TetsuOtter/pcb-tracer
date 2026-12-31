@@ -1,7 +1,9 @@
 // pcb-tracer の Worker。静的ファイル（app/dist）と API（/api/*・/auth/*）を 1 つの Worker で配る。
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "pcb-tracer",
+  // workers.dev の URL は <name>.<アカウントのサブドメイン>.workers.dev。アカウントのサブドメインが pcb-tracer なので
+  // app.pcb-tracer.workers.dev になる。変えると別の Worker として出るので、古い Worker は手で消す。
+  "name": "app",
   "main": "api/src/worker.ts",
   "compatibility_date": "2026-12-01",
   "observability": { "enabled": true },

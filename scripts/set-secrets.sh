@@ -70,7 +70,7 @@ fields_cf_deploy='トークンの値|production/CLOUDFLARE_API_TOKEN|cftoken'
 
 title_oauth='GitHub OAuth App（ログイン用）'
 guide_oauth='GitHub → Settings → Developer settings → OAuth Apps → 作った App
-  Homepage URL: https://pcb-tracer.<サブドメイン>.workers.dev
+  Homepage URL: https://app.pcb-tracer.workers.dev（app は wrangler.jsonc の name）
   Authorization callback URL: 上と同じ URL + /auth/callback
   （サブドメインは Cloudflare の Workers & Pages の画面に出る）
   Client secret は Generate a new client secret で作る。一度しか出ない。'
