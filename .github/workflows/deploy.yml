@@ -61,7 +61,8 @@ jobs:
             echo "## terraform plan"
             if [ "$code" = 2 ]; then echo "変更あり。下を確かめてから infra-apply を承認する。"; else echo "変更なし（apply は飛ばして、そのままデプロイする）。"; fi
             echo '```'
-            terraform show -no-color tfplan
+            # Job summary は自動で伏せ字にならないので、アカウント ID を伏せる。
+            terraform show -no-color tfplan | sed "s/${TF_VAR_account_id}/***/g"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       # public repo の artifact は誰でも取れる。plan に秘密の値は入らない（鍵は環境変数で渡す）が、保存は最短の 1 日にする。

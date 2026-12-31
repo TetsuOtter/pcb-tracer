@@ -90,10 +90,6 @@ jobs:
               printf 'R2: '; cf "/accounts/${TF_VAR_account_id}/r2/buckets" '[.result.buckets[] | "\(.name)(\(.jurisdiction // "default"), \(.location // "?"))"] | join(", ")'
             } >> plan.log 2>&1
           fi
-          # PR のコメントはログと違って自動で伏せ字にならないので、アカウント ID と鍵の ID を伏せる。
-          for v in "$TF_VAR_account_id" "$AWS_ACCESS_KEY_ID"; do
-            [ -n "$v" ] && sed -i "s/$v/***/g" plan.log
-          done
           cat plan.log
           case "$code" in
             0) head='変更なし' ;;
@@ -109,6 +105,11 @@ jobs:
             if [ "$code" = 1 ]; then tail -c 60000 plan.log; else terraform show -no-color tfplan | tail -c 60000; fi
             echo '```'
           } > comment.md
+          # PR のコメントと Job summary はログと違って自動で伏せ字にならないので、
+          # アカウント ID と鍵の ID を伏せる（plan の account_id、診断の出力など、どこに出ても）。
+          for v in "$TF_VAR_account_id" "$AWS_ACCESS_KEY_ID"; do
+            if [ -n "$v" ]; then sed -i "s/$v/***/g" comment.md; fi
+          done
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
           echo "code=$code" >> "$GITHUB_OUTPUT"
       # 前の plan のコメントがあれば書き換え、無ければ作る。
