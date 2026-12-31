@@ -4,9 +4,11 @@ import type { DataSource } from '../data/source';
 import { newId } from '../data/ids';
 import * as G from './geom';
 import { spreadNet, traceEndNodes } from './connect';
-import { type FullSpec, localPins, pinWorld, placeFromClicks, rowEndPin, spanPin } from './footprint';
+import { follower, type Followed } from './follow';
+import { dragHandle, layoutPart, partHandles, placePart, relabelPart, tempRef, type PartHandle, type Shape } from './component';
+import { type FullSpec, footprintError, localPins, pinWorld, spanPin } from './footprint';
 import {
-  TAG_COLORS, defaultPad, defaultVia, endPos, isNode, mergeNets, netOf, newNetEnt, pruneEmptyNets, withNet, type NodeEnt,
+  TAG_COLORS, defaultPad, defaultVia, endPos, isNode, mergeNets, netOf, newNetEnt, nodeRadius, pruneEmptyNets, withNet, type NodeEnt,
 } from './model';
 
 export type Tool = 'select' | 'trace' | 'via' | 'pad' | 'link' | 'component' | 'paint' | 'assign' | 'align' | 'note';
@@ -23,7 +25,17 @@ export interface Hit {
 }
 
 interface TraceDraft { pts: Pt[]; start: Hit | null; cursor: Pt | null }
-interface CompDraft { ref: string; value: string; spec: FullSpec; clicks: Pt[] }
+interface CompDraft { spec: FullSpec; clicks: Pt[] }
+
+const SPEC_KEY = 'pcb-tracer:partSpec';
+/** 前に置いた部品の形（同じ形を続けて置くことが多いので、このブラウザに覚える）。 */
+function lastSpec(): FullSpec {
+  try {
+    const s = JSON.parse(localStorage.getItem(SPEC_KEY) ?? '') as FullSpec;
+    if (['qfp', 'sop', 'dip', 'sip', 'header', 'two'].includes(s.kind) && !footprintError(s)) return { kind: s.kind, pins: s.pins, cols: s.cols, pitch: 1, span: 1 };
+  } catch { /* 初めて・壊れている */ }
+  return { kind: 'sop', pins: 8, pitch: 1, span: 1 };
+}
 
 const TOUCH_SLOP = 8;
 const DOUBLE_TAP_MS = 350;
@@ -68,6 +80,12 @@ export class Engine {
   /** Pencil を使ったら、指は画面移動だけにする（手のひらや指で誤って描かないように）。 */
   penMode = false;
   trace: TraceDraft | null = null;
+  /**
+   * 次に押すビア・ピンの丸の中に、着くのではなく折れ点を置く（1 回だけ）。
+   * 丸の中の押した位置で見分けないのは、中心から少しずれて押しただけの「着いた」を取りこぼすため。
+   */
+  bendInNode = false;
+  toggleBend() { this.bendInNode = !this.bendInNode; this.snap = null; this.request(); this.emitUi(); }
   linkStart: { end: LinkEnd } | null = null;
   /** 結線の端として配線を押したとき、その配線の先にあるピン・ビア（どれと結ぶかを選んでもらう）。 */
   linkPick: string[] | null = null;
@@ -90,8 +108,9 @@ export class Engine {
   private pointers = new Map<number, { x: number; y: number; type: string; sx: number; sy: number; moved: boolean }>();
   private gesture: null | { kind: 'pan'; tx: number; ty: number; sx: number; sy: number }
     | { kind: 'pinch'; d0: number; c0: Pt; view: View }
-    | { kind: 'move'; ids: string[]; start: Pt; orig: Map<string, AnyEnt>; moved: boolean }
-    | { kind: 'vertex'; id: string; vtx: number; orig: AnyEnt } = null;
+    | { kind: 'move'; ids: string[]; start: Pt; orig: Map<string, AnyEnt>; moved: boolean; follow?: (d: Pt) => Followed }
+    | { kind: 'vertex'; id: string; vtx: number; orig: AnyEnt }
+    | { kind: 'resize'; comp: Ent<'component'>; handle: PartHandle; at: Pt; start: Pt; sx: number; sy: number; orig: Map<string, AnyEnt>; moved: boolean } = null;
   private lastTap = { t: 0, x: 0, y: 0 };
   private resizeObs: ResizeObserver;
 
@@ -389,6 +408,10 @@ export class Engine {
       const s = i === this.selVtx ? 6 : 4;
       c.fillRect(p[0] - s * k, p[1] - s * k, 2 * s * k, 2 * s * k);
     });
+    for (const h of this.handles()) {
+      c.fillStyle = '#ffeb3b'; c.strokeStyle = '#000'; c.lineWidth = 1.5 * k;
+      c.beginPath(); c.rect(h.pt[0] - 6 * k, h.pt[1] - 6 * k, 12 * k, 12 * k); c.fill(); c.stroke();
+    }
     this.drawNotes(k);
     // 下書き
     if (this.trace?.pts.length) {
@@ -477,11 +500,7 @@ export class Engine {
   }
 
   defaultR(e: AnyEnt): number {
-    if (e.kind === 'pad' && e.data.comp) {
-      const comp = this.store.get(e.data.comp, 'component');
-      if (comp) return comp.data.place.scale * 0.32;
-    }
-    return 8;
+    return isNode(e) ? nodeRadius(this.store, { ...e, data: { ...e.data, r: null } } as NodeEnt) : 8;
   }
 
   private text(s: string, x: number, y: number, k: number, color: string, px: number) {
@@ -499,8 +518,8 @@ export class Engine {
     const pts = [...d.clicks, this.snap ?? this.cursorWorld];
     c.fillStyle = '#ffeb3b';
     for (const p of d.clicks) { c.beginPath(); c.arc(p[0], p[1], 5 * k, 0, Math.PI * 2); c.fill(); }
-    if (pts.length >= 2) {
-      const { place, spec } = placeFromClicks(d.spec, pts[0], pts[1], pts[2] ?? null);
+    if (pts.length >= 2 && !footprintError(d.spec)) {
+      const { place, spec } = placePart(d.spec, pts[0], pts[1], pts[2] ?? null, null);
       c.strokeStyle = '#ffeb3b'; c.lineWidth = 1.5 * k;
       for (const lp of localPins(spec)) {
         const p = pinWorld(place, lp.u, lp.v);
@@ -633,15 +652,15 @@ export class Engine {
         // 指 1 本は離すまで決めない（2 本目が来たらピンチ、動いたら画面移動、そのまま離したらタップ）。
         this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
         // ただし、選んであるもの（その折れ点）の上から指でドラッグしたら、それを動かす（iPad での位置の調整）。
-        if (this.tool === 'select' && !this.readonly && this.sel) {
+        if ((this.tool === 'select' || this.tool === 'via' || this.tool === 'pad') && !this.readonly && this.sel) {
           const w = this.s2w(sp[0], sp[1]);
-          const hit = this.pick(w, 14);
+          const hit = this.startResize(w, sp, 20) ? null : this.pick(w, 14);
           if (hit && hit.ent.id === this.sel) {
-            if (hit.kind === 'vertex' && hit.ent.kind === 'trace') {
+            if (hit.kind === 'vertex' && hit.ent.kind === 'trace' && this.tool === 'select') {
               this.gesture = { kind: 'vertex', id: hit.ent.id, vtx: hit.vtx!, orig: hit.ent };
               this.selVtx = hit.vtx!;
               this.request(); this.emitUi();
-            } else if (hit.kind !== 'link') this.startMove(hit.ent, w);
+            } else if (hit.kind !== 'link' && this.canMove(hit.ent)) this.startMove(hit.ent, w);
           }
         }
       }
@@ -687,9 +706,25 @@ export class Engine {
       this.request();
       return;
     }
-    if (g?.kind === 'move') { this.dragMove(g, w); return; }
+    if (g?.kind === 'move') {
+      // 選ぶつもりで押したときの手ぶれで動かさない（つながっている配線まで変わってしまう）
+      if (!g.moved && G.dist(w, g.start) * this.view.s < 3) return;
+      this.dragMove(g, w);
+      return;
+    }
+    if (g?.kind === 'resize') {
+      if (!g.moved && Math.hypot(sp[0] - g.sx, sp[1] - g.sy) < 3) return;
+      g.moved = true;
+      const to: Pt = [g.at[0] + w[0] - g.start[0], g.at[1] + w[1] - g.start[1]];
+      const pads = [...g.orig.values()].filter((e): e is Ent<'pad'> => e.kind === 'pad');
+      const traces = [...g.orig.values()].filter((e): e is Ent<'trace'> => e.kind === 'trace');
+      for (const e of layoutPart(g.comp, pads, traces, dragHandle({ place: g.comp.data.place, spec: g.comp.data.footprint }, g.handle, to)).put) this.liveSet(e, e.data);
+      return;
+    }
     if (g?.kind === 'vertex') {
-      const hit = this.pick(w, 10, { exclude: g.id });
+      let hit = this.pick(w, 10, { exclude: g.id });
+      // 丸の中でも中心から離れていれば吸着しない（ビアの中の曲がり角の位置を直せるように）
+      if (hit && isNode(hit.ent) && G.dist(w, hit.pt) > Math.max(nodeRadius(this.store, hit.ent) * 0.5, 6 / this.view.s)) hit = null;
       let p = hit && hit.kind !== 'comp' ? hit.pt : w;
       const cur = this.store.get(g.id, 'trace');
       // Shift: 隣の折れ点に対して水平・垂直・45° に吸着
@@ -706,7 +741,8 @@ export class Engine {
     // ホバー（マウス・Pencil のホバー）
     const drawing = this.tool === 'trace' || this.tool === 'via' || this.tool === 'pad' || this.tool === 'link' || this.tool === 'align' || this.tool === 'component';
     const hit = this.pick(w, 10);
-    const snappable = !!hit && (this.tool === 'link' ? hit.kind === 'node' : hit.kind !== 'comp');
+    const bending = this.tool === 'trace' && this.bendInNode && hit?.kind === 'node';
+    const snappable = !!hit && !bending && (this.tool === 'link' ? hit.kind === 'node' : hit.kind !== 'comp');
     let snap: Pt | null = drawing && snappable ? hit!.pt : null;
     if (this.trace && !hit && e.shiftKey) snap = G.constrain45(this.trace.pts[this.trace.pts.length - 1], w);
     if (this.trace) this.trace.cursor = snap ?? w;
@@ -732,8 +768,8 @@ export class Engine {
     if (ptr?.type === 'touch') {
       const remaining = [...this.pointers.values()].filter((p) => p.type === 'touch');
       if (g?.kind === 'pinch') { if (!remaining.length) this.gesture = null; else this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: remaining[0].x, sy: remaining[0].y }; this.emitUi(); return; }
-      if (g?.kind === 'move' || g?.kind === 'vertex') {
-        const orig = g.kind === 'move' ? g.orig : new Map([[g.id, g.orig]]);
+      if (g?.kind === 'move' || g?.kind === 'vertex' || g?.kind === 'resize') {
+        const orig = g.kind !== 'vertex' ? g.orig : new Map([[g.id, g.orig]]);
         this.gesture = null;
         if (ptr.moved) { this.commitLive(orig); this.emitUi(); this.request(); return; }
         // 動かさずに離した＝タップ。途中の見た目を戻して、ふつうのタップとして扱う
@@ -754,6 +790,10 @@ export class Engine {
       }
       this.emitUi();
       return;
+    }
+    if (g?.kind === 'resize') {
+      // 動かさずに離したら、つまみの下のピンを選ぶ
+      if (g.moved) this.commitLive(g.orig); else this.selectAt([g.sx, g.sy]);
     }
     if (g?.kind === 'move' || g?.kind === 'vertex') this.commitLive(g.kind === 'move' ? g.orig : new Map([[g.id, g.orig]]));
     this.gesture = null;
@@ -789,6 +829,8 @@ export class Engine {
     if (this.readonly && this.tool !== 'select') this.setTool('select');
     switch (this.tool) {
       case 'select': {
+        // 指のタップは離したあとに来るので、つまみは見ない（指のドラッグは onDown で始めてある）
+        if (ptype !== 'touch' && this.startResize(w, sp, tol)) return;
         if (hit && hit.kind === 'vertex' && this.sel === hit.ent.id && !this.readonly) {
           this.gesture = { kind: 'vertex', id: hit.ent.id, vtx: hit.vtx!, orig: hit.ent };
           this.selVtx = hit.vtx!;
@@ -799,10 +841,10 @@ export class Engine {
         if ((hit?.ent.id ?? null) !== this.sel) this.selVtx = null;
         this.sel = hit?.ent.id ?? null;
         this.selNet = hit ? netOf(hit.ent) : null;
-        if (hit && !this.readonly && (hit.kind === 'node' || hit.kind === 'comp' || hit.kind === 'note')) this.startMove(hit.ent, w);
+        if (hit && !this.readonly && (hit.kind === 'comp' || hit.kind === 'note')) this.startMove(hit.ent, w);
         // 選んである配線の線の上を押したら、配線全体をドラッグで動かす（写真からの微妙なずれの調整）
         else if (hit && !this.readonly && hit.kind === 'seg' && wasSel === hit.ent.id) this.startMove(hit.ent, w);
-        else if (!hit && ptype === 'mouse') this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
+        else if ((!hit || hit.kind === 'node') && ptype === 'mouse') this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
         if (dbl && hit) { const n = netOf(hit.ent); if (n) this.zoomToNet(n); }
         this.request(); this.emitUi();
         return;
@@ -849,6 +891,17 @@ export class Engine {
     this.request(); this.emitUi();
   }
 
+  /**
+   * 今の道具で動かせるか。ビア・ピンはめったに動かさず、選ぶだけのつもりでずらすと配線まで変わるので、
+   * それぞれの道具のときだけにする。部品のピンは部品ごと動かす。
+   */
+  canMove(e: AnyEnt): boolean {
+    if (this.readonly) return false;
+    if (e.kind === 'via') return this.tool === 'via';
+    if (e.kind === 'pad') return this.tool === 'pad' && !e.data.comp;
+    return this.tool === 'select';
+  }
+
   private startMove(ent: AnyEnt, w: Pt) {
     // 動かすもの: ビア・ピン本体、部品ならその全ピン。重なっている配線の頂点も一緒に動かす。
     const ids: string[] = [ent.id];
@@ -856,15 +909,29 @@ export class Engine {
     if (ent.kind === 'pad' && ent.data.comp) { this.gesture = null; return; } // 部品のピンは部品ごと動かす
     const orig = new Map<string, AnyEnt>();
     for (const id of ids) orig.set(id, this.store.get(id)!);
+    if (isNode(ent)) {
+      this.gesture = { kind: 'move', ids, start: w, orig, moved: false, follow: follower(this.store.values(), [ent]) };
+      return;
+    }
     const nodePts = ids.map((id) => this.store.get(id)).filter(isNode).map((n) => [n.data.x, n.data.y] as Pt);
     for (const t of this.store.all('trace'))
       if (t.data.pts.some((q) => nodePts.some((np) => G.dist(q, np) < 0.6))) { ids.push(t.id); orig.set(t.id, t); }
     this.gesture = { kind: 'move', ids, start: w, orig, moved: false };
   }
 
-  private dragMove(g: { ids: string[]; start: Pt; orig: Map<string, AnyEnt>; moved: boolean }, w: Pt) {
+  private dragMove(g: { ids: string[]; start: Pt; orig: Map<string, AnyEnt>; moved: boolean; follow?: (d: Pt) => Followed }, w: Pt) {
     const dx = w[0] - g.start[0], dy = w[1] - g.start[1];
     g.moved = true;
+    if (g.follow) {
+      const f = g.follow([dx, dy]);
+      const next = new Map<string, AnyEnt>([...f.traces, ...f.links].map((e) => [e.id, e]));
+      // 追従するものは動かす量で変わる。前の位置では動いていて、今は動かないものを元に戻す
+      for (const id of [...this.live.keys()]) if (!next.has(id) && !g.ids.includes(id)) { this.store.preview(g.orig.get(id)!); this.live.delete(id); }
+      for (const [id, e] of next) {
+        if (!g.orig.has(id)) g.orig.set(id, this.store.get(id)!);
+        this.liveSet(e, e.data);
+      }
+    }
     const moved = new Map<string, Pt>(); // 旧位置 → 新位置（配線の頂点を追従させる）
     for (const id of g.ids) {
       const o = g.orig.get(id)!;
@@ -892,7 +959,9 @@ export class Engine {
 
   /* ----- 配線 ----- */
   private traceClick(w: Pt, hit: Hit | null, shift: boolean, dbl: boolean) {
-    let p = hit ? hit.pt : w;
+    const bend = this.bendInNode && hit?.kind === 'node';
+    if (bend) this.bendInNode = false;
+    let p = hit && !bend ? hit.pt : w;
     if (!this.trace) {
       this.trace = { pts: [p], start: hit, cursor: null };
       this.request(); this.emitUi();
@@ -903,7 +972,7 @@ export class Engine {
     if (dbl || G.dist(last, p) < 0.5) { this.finishTrace(null); return; }
     this.trace.pts.push(p);
     // ビア・ピン、または別の配線に着いたら確定する。
-    if (hit && (hit.kind === 'node' || hit.kind === 'vertex' || hit.kind === 'seg') && hit.ent.id !== this.trace.start?.ent.id) {
+    if (hit && !bend && (hit.kind === 'node' || hit.kind === 'vertex' || hit.kind === 'seg') && hit.ent.id !== this.trace.start?.ent.id) {
       this.finishTrace(hit);
       return;
     }
@@ -913,6 +982,7 @@ export class Engine {
   finishTrace(endHit: Hit | null) {
     const d = this.trace;
     this.trace = null;
+    this.bendInNode = false;
     if (!d || d.pts.length < 2) { this.request(); this.emitUi(); return; }
     const pts = d.pts.map((p) => [+p[0].toFixed(1), +p[1].toFixed(1)] as Pt);
     this.store.transact((w) => {
@@ -956,7 +1026,13 @@ export class Engine {
 
   /* ----- ビア・ピン ----- */
   private placeNode(w: Pt, hit: Hit | null) {
-    if (hit && hit.kind === 'node') { this.sel = hit.ent.id; this.selNet = netOf(hit.ent); this.request(); this.emitUi(); return; }
+    if (hit && hit.kind === 'node') {
+      this.sel = hit.ent.id;
+      this.selNet = netOf(hit.ent);
+      if (this.canMove(hit.ent)) { this.snap = null; this.startMove(hit.ent, w); }
+      this.request(); this.emitUi();
+      return;
+    }
     let label = '';
     if (this.tool === 'pad') {
       const l = prompt('ピン名（例: IC1-50 /CS0）。空欄のままでも置けます', '');
@@ -1020,28 +1096,41 @@ export class Engine {
   }
 
   /* ----- 部品 ----- */
-  startComponent(ref: string, value: string, spec: FullSpec) {
-    this.setTool('component');
-    this.comp = { ref, value, spec, clicks: [] };
-    this.emitUi();
+  /** 置く部品の形を変える（押した点はそのまま）。 */
+  setCompSpec(patch: Partial<FullSpec>) {
+    if (!this.comp) return;
+    const spec = { ...this.comp.spec, ...patch };
+    if (spec.kind === 'two') spec.pins = 2;
+    spec.cols = spec.kind === 'header' ? spec.cols ?? spec.pins : undefined;
+    this.comp = { ...this.comp, spec };
+    if (!footprintError(spec)) localStorage.setItem(SPEC_KEY, JSON.stringify(spec));
+    this.request(); this.emitUi();
   }
   compPrompt(): string {
     const d = this.comp;
     if (!d) return '';
-    const sp = spanPin(d.spec);
-    const steps = [`${d.ref} の 1 番ピンの中心`, `${d.ref} の ${rowEndPin(d.spec)} 番ピン（1 列目の最後）`, sp ? `${d.ref} の ${sp} 番ピン（列の間隔と向きを決める）` : ''];
-    return steps[d.clicks.length] || '';
+    const err = footprintError(d.spec);
+    if (err) return err;
+    const third = d.spec.kind === 'qfp' ? '2 つ目の角をはさんだ、となりの辺の最初の端子' : '最初の端子の真向かいの端子（反対側の列）';
+    return ['端の端子の中心（1 番が分かれば 1 番から）', '同じ列の、反対の端の端子', third][d.clicks.length] ?? '';
   }
   private compClick(p: Pt) {
     const d = this.comp;
-    if (!d) { this.toast('先に「部品を置く」で部品の種類を選んでください'); return; }
+    if (!d) return;
+    const err = footprintError(d.spec);
+    if (err) { this.toast(err); return; }
+    const last = d.clicks[d.clicks.length - 1];
+    if (last && G.dist(last, p) < 0.5) return;
     d.clicks.push(p);
     const need = spanPin(d.spec) ? 3 : 2;
     if (d.clicks.length < need) { this.request(); this.emitUi(); return; }
-    const { place, spec } = placeFromClicks(d.spec, d.clicks[0], d.clicks[1], d.clicks[2] ?? null);
+    // 1 番がどれか分からなくても置けるよう、番号の回る向きは押した順ではなく、描いている層の面から決める
+    const side = this.layerOf(this.activeLayer)?.side;
+    const { place, spec } = placePart(d.spec, d.clicks[0], d.clicks[1], need === 3 ? d.clicks[2] : null, side === 'top' ? false : side === 'bottom' ? true : null);
     const compId = newId('c');
+    const ref = tempRef(this.store.all('component').map((c) => c.data.ref));
     this.store.transact((w) => {
-      w.put({ id: compId, kind: 'component', data: { ref: d.ref, value: d.value, footprint: spec, place, side: place.mirror ? 'bottom' : 'top', note: '' } });
+      w.put({ id: compId, kind: 'component', data: { ref, value: '', footprint: spec, place, side: place.mirror ? 'bottom' : 'top', note: '' } });
       for (const lp of localPins(spec)) {
         const [x, y] = pinWorld(place, lp.u, lp.v);
         w.put({ id: newId('p'), kind: 'pad', data: { ...defaultPad(+x.toFixed(1), +y.toFixed(1), null), shape: lp.pin === '1' || lp.pin === 'A1' ? 'square' : 'round', comp: compId, pin: lp.pin } });
@@ -1050,22 +1139,64 @@ export class Engine {
     this.comp = null;
     this.sel = compId;
     this.setTool('select');
-    this.toast(`${d.ref} を置きました（${spec.pins} ピン）`);
+    this.toast(`${spec.pins} 端子の部品を置きました。名前と番号は「選択中」の欄で、あとから入れられます`);
   }
 
-  /** 部品のピン位置を、配置（place）から作り直す（ネットは残す）。 */
-  relayoutComponent(compId: string, place = this.store.get(compId, 'component')?.data.place) {
+  /** 部品番号を付ける。同じ番号があると、ネットリストとの照合がどちらか決まらないので断る。 */
+  renameComponent(id: string, ref: string): boolean {
+    const comp = this.store.get(id, 'component');
+    if (!comp || !ref || ref === comp.data.ref) return false;
+    if (this.store.all('component').some((c) => c.id !== id && c.data.ref === ref)) { this.toast(`${ref} はもうあります`); return false; }
+    this.store.transact((w) => w.put({ ...comp, data: { ...comp.data, ref } }));
+    return true;
+  }
+
+  /** 端子の位置とネットはそのままで、番号だけを付け直す。 */
+  relabelComponent(compId: string, make: (s: Shape) => Shape | null) {
     const comp = this.store.get(compId, 'component');
-    if (!comp || !place) return;
-    const pins = new Map(this.store.all('pad').filter((p) => p.data.comp === compId).map((p) => [p.data.pin, p]));
+    if (!comp || this.readonly) return;
+    const next = make({ place: comp.data.place, spec: comp.data.footprint });
+    if (!next) { this.toast('1 番にできるのは、端（格子なら角）の端子です'); return; }
+    const put = relabelPart(comp, this.store.all('pad').filter((p) => p.data.comp === compId), next);
+    this.store.transact((w) => put.forEach((e) => w.put(e)));
+  }
+
+  /** 部品のピンを、新しい形に並べ直す（ネットは残す）。ピン数が減って、使っているピンが消えるときは確かめる。 */
+  reshapeComponent(compId: string, make: (s: Shape) => Shape) {
+    const comp = this.store.get(compId, 'component');
+    if (!comp || this.readonly) return;
+    const r = this.layout(comp, make({ place: comp.data.place, spec: comp.data.footprint }));
+    const gone = new Set(r.remove.map((p) => p.id));
+    const links = this.store.all('link').filter((l) => gone.has(l.data.a.ref ?? '') || gone.has(l.data.b.ref ?? ''));
+    const used = r.remove.filter((p) => p.data.net || p.data.note);
+    if ((used.length || links.length) && !confirm(`${comp.data.ref} のピンが ${gone.size} 本なくなります（ネットかメモのあるピン ${used.length} 本、結線 ${links.length} 本も消えます）。よろしいですか？`)) { this.emitUi(); return; }
     this.store.transact((w) => {
-      w.put({ ...comp, data: { ...comp.data, place } });
-      for (const lp of localPins(comp.data.footprint)) {
-        const [x, y] = pinWorld(place, lp.u, lp.v);
-        const old = pins.get(lp.pin);
-        if (old) w.put({ ...old, data: { ...old.data, x: +x.toFixed(1), y: +y.toFixed(1) } });
-      }
+      for (const e of r.put) w.put(e);
+      for (const id of [...links.map((l) => l.id), ...gone]) w.remove(id);
+      if (gone.size) pruneEmptyNets(this.store, w);
     });
+  }
+  private layout(comp: Ent<'component'>, shape: Shape) {
+    return layoutPart(comp, this.store.all('pad').filter((p) => p.data.comp === comp.id), this.store.all('trace'), shape);
+  }
+
+  /** 選んである部品の、形を直すつまみ。画面で小さすぎるときは、部品を動かす・ピンを選ぶ邪魔になるので出さない。 */
+  private handles() {
+    const comp = this.tool === 'select' && !this.readonly && this.sel ? this.store.get(this.sel, 'component') : undefined;
+    if (!comp) return [];
+    const hs = partHandles({ place: comp.data.place, spec: comp.data.footprint });
+    const close = hs.some((a, i) => hs.some((b, j) => j > i && !(a.handle === 'end' && b.handle === 'span') && G.dist(a.pt, b.pt) * this.view.s < 48));
+    return close ? [] : hs;
+  }
+  /** つまみの上なら、形を直すドラッグを始める。 */
+  private startResize(w: Pt, sp: Pt, tolPx: number): boolean {
+    const near = this.handles().map((h) => ({ h, d: G.dist(h.pt, w) * this.view.s })).filter((x) => x.d <= tolPx).sort((a, b) => a.d - b.d)[0];
+    if (!near) return false;
+    const comp = this.store.get(this.sel!, 'component')!;
+    const shape = { place: comp.data.place, spec: comp.data.footprint };
+    const orig = new Map(this.layout(comp, shape).put.map((e) => [e.id, this.store.get(e.id)!]));
+    this.gesture = { kind: 'resize', comp, handle: near.h.handle, at: near.h.pt, start: w, sx: sp[0], sy: sp[1], orig, moved: false };
+    return true;
   }
 
   /* ----- ネット割当 ----- */
@@ -1129,6 +1260,8 @@ export class Engine {
   setTool(t: Tool) {
     if (this.trace && t !== 'trace') this.finishTrace(null);
     if (t !== 'component') this.comp = null;
+    else this.comp ??= { spec: lastSpec(), clicks: [] };
+    this.bendInNode = false;
     if (t !== 'link') { this.linkStart = null; this.linkPick = null; }
     this.tool = t;
     this.alignPend = null;
@@ -1137,10 +1270,11 @@ export class Engine {
   }
 
   cancel() {
+    this.bendInNode = false;
     if (this.trace) this.trace = null;
     else if (this.linkPick) this.linkPick = null;
     else if (this.linkStart) this.linkStart = null;
-    else if (this.comp) { if (this.comp.clicks.length) this.comp.clicks.pop(); else this.comp = null; }
+    else if (this.comp) { if (this.comp.clicks.length) this.comp.clicks.pop(); else { this.setTool('select'); return; } }
     else if (this.alignPend) this.alignPend = null;
     else { this.sel = null; this.selNet = null; }
     this.request(); this.emitUi();
@@ -1188,6 +1322,10 @@ export class Engine {
   nudgeSelected(d: Pt) {
     const e = this.sel ? this.store.get(this.sel) : undefined;
     if (!e) return;
+    if (isNode(e) && !this.canMove(e)) {
+      this.toast(e.kind === 'pad' && e.data.comp ? '部品のピンは、部品を選んで動かしてください' : `${e.kind === 'via' ? 'ビア' : 'ピン'}は、「${e.kind === 'via' ? 'ビア' : 'ピン'}」の道具のときだけ動かせます`);
+      return;
+    }
     if (e.kind === 'trace' && this.selVtx !== null && e.data.pts[this.selVtx]) {
       const pts = e.data.pts.map((q, i) => (i === this.selVtx ? [+(q[0] + d[0]).toFixed(1), +(q[1] + d[1]).toFixed(1)] as Pt : q));
       this.store.transact((w) => w.put({ ...e, data: { ...e.data, pts } }));
@@ -1289,7 +1427,8 @@ export class Engine {
     }
     const map: Record<string, Tool> = { v: 'select', t: 'trace', a: 'via', p: 'pad', k: 'link', u: 'component', n: 'assign', r: 'align', m: 'note' };
     const tool = map[k.toLowerCase()];
-    if (tool) { if (tool === 'component' && !this.comp) this.emitUi(); this.setTool(tool); return; }
+    if (tool) { this.setTool(tool); return; }
+    if (k.toLowerCase() === 'b' && this.tool === 'trace') { this.toggleBend(); return; }
     if (k.toLowerCase() === 'l') { this.cycleLayer(); return; }
     if (k.toLowerCase() === 'f') { this.fit(); return; }
     if (k.toLowerCase() === 's') { this.cycleViewLayer(); return; }
