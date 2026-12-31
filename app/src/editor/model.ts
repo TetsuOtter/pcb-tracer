@@ -47,7 +47,8 @@ export function newNetEnt(store: BoardStore, name?: string): Ent<'net'> {
   let n = nets.length + 1;
   const names = new Set(nets.map((x) => x.data.name));
   while (!name && names.has(`N${String(n).padStart(3, '0')}`)) n++;
-  const data: NetData = { name: name || `N${String(n).padStart(3, '0')}`, color: NET_COLORS[nets.length % NET_COLORS.length], conf: '', note: '' };
+  // 色は自動（''）。電源・GND は名前から、ほかはネットごとに違う色になる（netDisplayColor）。
+  const data: NetData = { name: name || `N${String(n).padStart(3, '0')}`, color: '', conf: '', note: '' };
   return { id: newId('n'), kind: 'net', data };
 }
 

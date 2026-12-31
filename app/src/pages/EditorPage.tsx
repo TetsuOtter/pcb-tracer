@@ -281,7 +281,7 @@ function RightPanel({ eng }: { eng: Engine }) {
               onDoubleClick={() => eng.zoomToNet(n.id)}
               onMouseEnter={() => { eng.hover = { net: n.id, id: null }; eng.request(); }}
               onMouseLeave={() => { eng.hover = { net: null, id: null }; eng.request(); }}>
-              <span className="sw" style={{ background: n.data.color }} />
+              <span className="sw" style={{ background: eng.netColor(n.id) }} />
               <span className="grow ell"><b>{n.data.name}</b> <span className="mut small">{n.data.conf}</span><br /><span className="mut small">{info?.labels.slice(0, 6).join(', ') || `${info?.count ?? 0} 個`}</span></span>
             </div>
           );
@@ -323,12 +323,16 @@ function NetProps({ eng, n, labels }: { eng: Engine; n: Ent<'net'>; labels: stri
   return (
     <div>
       <div className="field"><label>名前</label><input defaultValue={n.data.name} key={n.id + n.data.name} disabled={ro} onBlur={(e) => e.target.value !== n.data.name && set({ name: e.target.value })} /></div>
-      <div className="field"><label>色</label><input type="color" value={n.data.color} disabled={ro} onChange={(e) => set({ color: e.target.value })} /></div>
+      <div className="field"><label>色</label>
+        <label className="small"><input type="checkbox" checked={!n.data.color} disabled={ro} onChange={(e) => set({ color: e.target.checked ? '' : eng.netColor(n.id) })} /> 自動</label>
+        <input type="color" value={eng.netColor(n.id)} disabled={ro} onChange={(e) => set({ color: e.target.value })} />
+      </div>
       <div className="field"><label>確度</label><select value={n.data.conf} disabled={ro} onChange={(e) => set({ conf: e.target.value as Confidence })}>{CONFIDENCES.map((c) => <option key={c} value={c}>{c || '（未設定）'}</option>)}</select></div>
       <div className="field"><label>メモ</label><textarea defaultValue={n.data.note} key={n.id + 'note'} rows={3} disabled={ro} onBlur={(e) => e.target.value !== n.data.note && set({ note: e.target.value })} /></div>
       <div className="mut small">部品: {labels.join(', ') || '（名前付きのピンなし）'}</div>
       <div className="hstack wrap">
         <button className="btn small" onClick={() => eng.zoomToNet(n.id)}>表示</button>
+        {!ro && <button className="btn small" title="このネットの配線を水平・垂直・45° にそろえる" onClick={() => { const r = eng.straighten(st.all('trace').filter((t) => t.data.net === n.id).map((t) => t.id)); eng.toast(`${r.changed} 本の角度を整えました（${r.skipped} 本はそのまま）`); }}>角度を整える</button>}
         {!ro && <button className="btn small" onClick={() => { const k = drawKnownLinks(st, n.id); eng.toast(k ? `結線を ${k} 本引きました` : 'つながっていない部分はありません'); }}>未接続を結線</button>}
         {!ro && <button className="btn small" onClick={() => { const t = prompt('統合先のネット名'); const k = st.all('net').find((x) => x.data.name === t); if (!k) { if (t) alert('見つかりません'); return; } st.transact((w) => mergeNets(st, w, k.id, n.id)); eng.selNet = k.id; }}>別ネットに統合</button>}
         {!ro && <button className="btn small danger" onClick={() => { if (!confirm(`ネット「${n.data.name}」を削除します（配線などは残り、ネット未割当になります）`)) return; st.transact((w) => { for (const e of netMembers(st, n.id)) w.put({ ...e, data: { ...e.data, net: null } } as AnyEnt); w.remove(n.id); }); eng.selNet = null; }}>削除</button>}
@@ -376,6 +380,12 @@ function Props({ eng, e }: { eng: Engine; e: AnyEnt }) {
       {e.kind === 'pad' && (
         <div className="field"><label>種類</label><select value={e.data.layer ?? ''} disabled={ro} onChange={(ev) => put({ layer: ev.target.value || null })}><option value="">スルーホール</option>{eng.board.layers.filter((l) => l.side !== 'inner').map((l) => <option key={l.id} value={l.id}>表面実装（{l.name}）</option>)}</select></div>
       )}
+      {e.kind === 'trace' && !ro && (
+        <div className="hstack wrap">
+          <button className="btn small" title="線分を水平・垂直・45° にそろえる（両端は動かさない。大きく動くときは変えない）" onClick={() => { const r = eng.straighten([e.id]); eng.toast(r.changed ? '角度を整えました' : '整えられませんでした（すでにそろっているか、動きが大きすぎます）'); }}>角度を整える</button>
+        </div>
+      )}
+      {(e.kind === 'trace' || e.kind === 'via' || e.kind === 'note' || (e.kind === 'pad' && !e.data.comp)) && !ro && <Nudge eng={eng} what={e.kind === 'trace' && eng.selVtx !== null ? `折れ点 ${eng.selVtx + 1}` : '全体'} />}
       {(e.kind === 'trace' || e.kind === 'link') && (
         <div className="field"><label>太さ</label>
           <input type="range" min={0.5} max={6} step={0.25} value={e.data.weight ?? 1} disabled={ro} onChange={(ev) => put({ weight: +ev.target.value === 1 ? null : +ev.target.value })} />
@@ -457,6 +467,7 @@ function StatusBar({ eng }: { eng: Engine }) {
   return (
     <div className="ed-status">
       <span>倍率 {(eng.view.s * 100).toFixed(0)}%</span>
+      <span title="線の濃さ（描く層以外を薄くしている線も含めて。このブラウザに覚えます）">濃さ <input type="range" className="mini-range" min={0.4} max={2.5} step={0.1} value={eng.lineAlpha} onChange={(ev) => eng.setLineAlpha(+ev.target.value)} /> ×{eng.lineAlpha.toFixed(1)}</span>
       <span title="配線・結線の太さ（画面全体・一時的。保存しない）">線 <input type="range" className="mini-range" min={0.5} max={6} step={0.25} value={eng.lineScale} onChange={(ev) => { eng.lineScale = +ev.target.value; eng.emitUi(); eng.request(); }} /> ×{eng.lineScale}</span>
       <span>x {eng.cursorWorld[0].toFixed(0)} y {eng.cursorWorld[1].toFixed(0)}</span>
       {eng.penMode && <span title="Pencil を使ったので、指は画面移動と選択だけにしています">✏️ Pencil モード <button className="link" onClick={() => { eng.penMode = false; eng.emitUi(); }}>解除</button></span>}
@@ -568,7 +579,7 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
       <div className="help small">
         <p><b>表示</b>：ホイール・ピンチで拡大縮小。空き場所のドラッグ、右ドラッグ、Space＋ドラッグ、指 1 本で画面移動。<kbd>F</kbd> で全体。</p>
         <p><b>写真</b>：<kbd>Tab</kbd>／<kbd>⇧Tab</kbd>（画面下の ◀▶）で 1 枚ずつ表示、<kbd>`</kbd> で全部。1 枚表示中に <kbd>Space</kbd>（画面下の「見比べ」）を押している間は直前の写真。表と裏の見比べに使います。1 枚表示にすると、描く層もその写真の面に切り替わります。</p>
-        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定。配線は写真で見える銅箔をなぞる線なので、どの層も実線（縁取りの色が層の色）。</p>
+        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定（折れ点のドラッグでも）。選んだ配線・ビアは矢印キーで 1 ずつ動かせます（折れ点を押すとその点だけ。<kbd>⇧</kbd> で 5）。配線は写真で見える銅箔をなぞる線なので、どの層も実線（縁取りの色が層の色）。</p>
         <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。点線の直線で描きます（実測は点が細かい）。端は 2 つとも、ビア・ピン・配線の頂点に付けます。部品やビアを動かすと追従します。</p>
         <p><b>部品 U</b>：IC・コネクタなどを置いて、全ピンを並べます。ネットリスト（CSV）を取り込むと、ピンにネットが付き、「既知のつながりを結線で引く」で一覧表の配線が全部画面に出ます。</p>
         <p><b>ビア A・ピン P</b>：置くだけ。ピンには「IC1-50 /CS0」のように名前を付けられます。<b>色 C</b>：ビア・ピンに印の色（表と裏の対応を示す用）。数字キーで色を選択。<b>ネット割当 N</b>：右でネットを選んでから押す。</p>
@@ -577,5 +588,18 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
         <p><b>保存</b>：自動。他の人の変更は数秒ごとに取り込みます（同じものを同時に直したときは後の変更が残ります）。</p>
       </div>
     </Modal>
+  );
+}
+
+/** 位置の微調整（iPad など矢印キーの無いとき用）。1 押しで 1（長押しの代わりに ×5 も）。 */
+function Nudge({ eng, what }: { eng: Engine; what: string }) {
+  const b = (label: string, d: [number, number]) => <button className="btn small" onClick={() => eng.nudgeSelected(d)}>{label}</button>;
+  return (
+    <div className="field"><label>位置</label>
+      <div className="nudge">
+        {b('←', [-1, 0])}{b('↑', [0, -1])}{b('↓', [0, 1])}{b('→', [1, 0])}
+        <span className="mut small">{what}を 1 ずつ（矢印キーでも。Shift: 5、Alt: 0.5。配線は選んだあと線をドラッグしても動きます）</span>
+      </div>
+    </div>
   );
 }

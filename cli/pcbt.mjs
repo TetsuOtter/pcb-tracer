@@ -46,6 +46,8 @@ const HELP = `pcbt — PCB Tracer の CLI（AI・スクリプト用）
   via <p> <b> --at X,Y [--net 名前] [--label 文]
   net <p> <b> --name 名前 [--color #RGB]      ネットを作る（あれば何もしない）
   assign <p> <b> <id>... --net 名前           ネットを割り当てる（--net "" で外す）
+  straighten <p> <b> [--net 名前] [--layer L] [--ids id,id] [--max-move 4] [--max-angle 15]
+                                    配線を水平・垂直・45° にそろえる（両端は動かさない）
   rm <p> <b> <id>...                削除
   apply <p> <b> <FILE|->            {"upserts":[{id,kind,data}],"deletes":[id]} をそのまま送る
 
@@ -199,6 +201,118 @@ async function readStdin() {
   const chunks = [];
   for await (const c of process.stdin) chunks.push(c);
   return Buffer.concat(chunks).toString('utf8');
+}
+
+/* ---------- 角度をそろえる（shared/src/octilinear.ts の写し。変えるときは両方直す） ---------- */
+
+function octilinear(pts, opts = {}) {
+  const maxA = ((opts.maxAngleDeg ?? 15) * Math.PI) / 180;
+  const maxMove = opts.maxMove ?? 4;
+  const same = { pts, changed: false };
+  if (pts.length < 2) return same;
+  // 重なった点を除く
+  const P = [pts[0]];
+  for (const p of pts.slice(1)) if (Math.hypot(p[0] - P[P.length - 1][0], p[1] - P[P.length - 1][1]) > 0.3) P.push(p);
+  if (P.length < 2) return same;
+  const n = P.length - 1;
+  const step = Math.PI / 4;
+  const dirs = [];
+  for (let i = 0; i < n; i++) {
+    const a = Math.atan2(P[i + 1][1] - P[i][1], P[i + 1][0] - P[i][0]);
+    const s = Math.round(a / step) * step;
+    dirs.push(Math.abs(a - s) <= maxA ? [Math.cos(s), Math.sin(s)] : null);
+  }
+  const out = n === 1 ? dogleg(P[0], P[1], dirs[0]) : snapChain(P, dirs);
+  if (!out) return same;
+  // 各点が元の折れ線からどれだけ離れたか（元の点の対応が崩れるので、折れ線までの距離で見る）
+  for (const q of out) if (distToPolyline(q, P) > maxMove) return same;
+  for (const q of P) if (distToPolyline(q, out) > maxMove) return same;
+  const r = out.map((q) => [round1(q[0]), round1(q[1])]);
+  const changed = r.length !== pts.length || r.some((q, i) => q[0] !== pts[i][0] || q[1] !== pts[i][1]);
+  return { pts: changed ? r : pts, changed };
+}
+
+const round1 = (v) => Math.round(v * 10) / 10;
+const cross = (a, b) => a[0] * b[1] - a[1] * b[0];
+
+function snapChain(P, dirs) {
+  const n = P.length - 1;
+  // 同じ向きになった隣の線分をまとめる
+  const segs = [];
+  for (let i = 0; i < n; i++) {
+    const last = segs[segs.length - 1];
+    if (last && last.dir && dirs[i] && Math.abs(cross(last.dir, dirs[i])) < 1e-9 && last.dir[0] * dirs[i][0] + last.dir[1] * dirs[i][1] > 0) last.to = i + 1;
+    else segs.push({ dir: dirs[i], from: i, to: i + 1 });
+  }
+  const m = segs.length;
+  if (m === 1) return segs[0].dir ? dogleg(P[0], P[n], segs[0].dir) : null;
+  // 端・触らない線分に接する点は固定。両端とも固定で向きが合わない線分は、触らないことにする（落ち着くまで）。
+  const fixedFrom = (k) => k === 0 || !segs[k - 1].dir;
+  const fixedTo = (k) => k === m - 1 || !segs[k + 1].dir;
+  for (let changed = true; changed;) {
+    changed = false;
+    for (let k = 0; k < m; k++) {
+      const s = segs[k];
+      if (!s.dir || !fixedFrom(k) || !fixedTo(k)) continue;
+      const v = [P[s.to][0] - P[s.from][0], P[s.to][1] - P[s.from][1]];
+      if (Math.abs(cross(v, s.dir)) / Math.max(1e-9, Math.hypot(v[0], v[1])) > 0.02) { s.dir = null; changed = true; }
+    }
+  }
+  // 各線分が通る点：固定の端があればそこ、なければ元の点の中点
+  const anchor = (k) => {
+    const s = segs[k];
+    if (fixedFrom(k)) return P[s.from];
+    if (fixedTo(k)) return P[s.to];
+    let x = 0, y = 0;
+    for (let i = s.from; i <= s.to; i++) { x += P[i][0]; y += P[i][1]; }
+    return [x / (s.to - s.from + 1), y / (s.to - s.from + 1)];
+  };
+  const out = [P[0]];
+  for (let k = 0; k < m - 1; k++) {
+    const a = segs[k], b = segs[k + 1];
+    if (!a.dir || !b.dir) { out.push(P[a.to]); continue; }
+    const pa = anchor(k), pb = anchor(k + 1);
+    const d = cross(a.dir, b.dir);
+    if (Math.abs(d) < 1e-9) return null;
+    const t = cross([pb[0] - pa[0], pb[1] - pa[1]], b.dir) / d;
+    out.push([pa[0] + a.dir[0] * t, pa[1] + a.dir[1] * t]);
+  }
+  out.push(P[n]);
+  // 交点の取り方しだいで向きが逆になる（短い線分が消える）ことがあるので確かめる
+  for (let k = 0; k < m; k++) {
+    const s = segs[k];
+    if (!s.dir) continue;
+    const v = [out[k + 1][0] - out[k][0], out[k + 1][1] - out[k][1]];
+    const len = Math.hypot(v[0], v[1]);
+    if (len < 0.3) continue;
+    if (Math.abs(cross(v, s.dir)) / len > 0.02 || v[0] * s.dir[0] + v[1] * s.dir[1] < 0) return null;
+  }
+  return out;
+}
+
+/** 2 点を 8 方向の 1 本か、45° と水平・垂直の 2 本でつなぐ。元の線に近い方を選ぶ。 */
+function dogleg(a, b, dir) {
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  if (dir && Math.abs(cross([dx, dy], dir)) < 0.05) return [a, b];
+  const ax = Math.abs(dx), ay = Math.abs(dy), sx = Math.sign(dx), sy = Math.sign(dy);
+  const diag = Math.min(ax, ay);
+  // 斜めを先に／まっすぐを先に の 2 通り
+  const c1 = [a[0] + sx * diag, a[1] + sy * diag];
+  const c2 = [b[0] - sx * diag, b[1] - sy * diag];
+  const dev = (c) => distToPolyline(c, [a, b]);
+  return [a, dev(c1) <= dev(c2) ? c1 : c2, b];
+}
+
+function distToPolyline(p, P) {
+  let best = Infinity;
+  for (let i = 0; i < P.length - 1; i++) {
+    const a = P[i], b = P[i + 1];
+    const vx = b[0] - a[0], vy = b[1] - a[1];
+    const L = vx * vx + vy * vy;
+    const t = L ? Math.max(0, Math.min(1, ((p[0] - a[0]) * vx + (p[1] - a[1]) * vy) / L)) : 0;
+    best = Math.min(best, Math.hypot(p[0] - a[0] - vx * t, p[1] - a[1] - vy * t));
+  }
+  return P.length === 1 ? Math.hypot(p[0] - P[0][0], p[1] - P[0][1]) : best;
 }
 
 /* ---------- ブラウザで承認するログイン ---------- */
@@ -416,6 +530,25 @@ const commands = {
     }
     const rev = await send(api, ctx, ups, [], opt);
     if (rev !== null) out({ net, ids: ups.map((u) => u.id), rev });
+  },
+
+  async straighten(api, opt, [p, b]) {
+    const ctx = await resolveBoard(api, p, b);
+    const st = await loadBoard(api, ctx);
+    const net = opt.net !== undefined ? (st.byId.get(String(opt.net))?.kind === 'net' ? String(opt.net) : st.nets.find((x) => x.data.name === opt.net)?.id) : undefined;
+    if (opt.net !== undefined && !net) throw new UsageError(`ネットが見つかりません: ${opt.net}`);
+    const ids = opt.ids ? new Set(String(opt.ids).split(',')) : null;
+    const o = { maxMove: opt['max-move'] ? Number(opt['max-move']) : 4, maxAngleDeg: opt['max-angle'] ? Number(opt['max-angle']) : 15 };
+    const ups = [];
+    let skipped = 0;
+    for (const e of st.ents) {
+      if (e.kind !== 'trace' || (ids && !ids.has(e.id)) || (net && e.data.net !== net) || (opt.layer && e.data.layer !== opt.layer)) continue;
+      const r = octilinear(e.data.pts, o);
+      if (r.changed) ups.push({ id: e.id, kind: 'trace', data: { ...e.data, pts: r.pts } });
+      else skipped++;
+    }
+    const rev = ups.length ? await send(api, ctx, ups, [], opt) : st.rev;
+    if (rev !== null) out({ changed: ups.length, unchanged: skipped, rev });
   },
 
   async rm(api, opt, [p, b, ...ids]) {

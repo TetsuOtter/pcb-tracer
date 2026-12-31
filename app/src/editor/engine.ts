@@ -1,4 +1,4 @@
-import type { BoardMeta, LinkData, LinkEnd, Pt, TraceData } from '@pcb-tracer/shared';
+import { netDisplayColor, octilinear, type BoardMeta, type LinkData, type LinkEnd, type Pt, type TraceData } from '@pcb-tracer/shared';
 import type { AnyEnt, BoardStore, Ent } from '../data/board-store';
 import type { DataSource } from '../data/source';
 import { newId } from '../data/ids';
@@ -39,6 +39,9 @@ export class Engine {
   dimOtherLayers = true;
   /** 配線・結線の太さの倍率（画面全体・一時的。保存しない）。 */
   lineScale = 1;
+  /** 線の濃さの倍率（薄く描いているもの＝描く層以外・強調の外も含めて濃くする）。このブラウザに覚える。 */
+  lineAlpha = Number(localStorage.getItem('pcb-tracer:lineAlpha')) || 1;
+  setLineAlpha(v: number) { this.lineAlpha = v; localStorage.setItem('pcb-tracer:lineAlpha', String(v)); this.request(); this.emitUi(); }
   /** 吹き出しメモの表示: 未解決だけ・全部・出さない。 */
   notesMode: 'open' | 'all' | 'none' = 'open';
   /** 新しく書くメモの書き手（ログイン中の login）。 */
@@ -46,6 +49,8 @@ export class Engine {
   /** 最後に描いた吹き出しの範囲（基板の座標）。当たり判定に使う。 */
   private noteRects = new Map<string, [number, number, number, number]>();
   sel: string | null = null;
+  /** 選んだ配線の中で、矢印キーで動かす折れ点（折れ点を押すと選ばれる）。 */
+  selVtx: number | null = null;
   selNet: string | null = null;
   hover: { net: string | null; id: string | null } = { net: null, id: null };
   paintColor = TAG_COLORS[0];
@@ -248,7 +253,7 @@ export class Engine {
     if (hl.net) return netOf(e) === hl.net || (e.kind === 'component' && false);
     return e.id === hl.id;
   }
-  netColor(id: string | null) { return (id && this.store.get(id, 'net')?.data.color) || '#b8bcc4'; }
+  netColor(id: string | null) { return netDisplayColor(id ? this.store.get(id, 'net') : undefined); }
   layerOf(id: string | null) { return this.board.layers.find((l) => l.id === id); }
   displayLabel(e: AnyEnt): string {
     if (e.kind === 'pad') {
@@ -274,10 +279,11 @@ export class Engine {
     c.lineCap = 'round';
     c.lineJoin = 'round';
     const hl = this.hlActive();
+    const A = this.lineAlpha;
     const alphaFor = (e: AnyEnt, layer: string | null) => {
-      if (hl) return this.isHl(e, hl) ? 1 : 0.13;
-      if (layer && this.dimOtherLayers && this.activeLayer && layer !== this.activeLayer) return 0.4;
-      return 1;
+      if (hl) return this.isHl(e, hl) ? 1 : Math.min(1, 0.15 * A);
+      if (layer && this.dimOtherLayers && this.activeLayer && layer !== this.activeLayer) return Math.min(1, 0.6 * A);
+      return Math.min(1, A);
     };
     const all = [...this.store.values()];
     // 部品の外形
@@ -318,7 +324,11 @@ export class Engine {
       if (this.sel === t.id) {
         c.setLineDash([]);
         c.globalAlpha = 1;
-        for (const p of t.data.pts) { c.fillStyle = '#fff'; c.fillRect(p[0] - 4 * k, p[1] - 4 * k, 8 * k, 8 * k); }
+        t.data.pts.forEach((p, i) => {
+          c.fillStyle = i === this.selVtx ? '#ffeb3b' : '#fff';
+          const s = i === this.selVtx ? 6 : 4;
+          c.fillRect(p[0] - s * k, p[1] - s * k, 2 * s * k, 2 * s * k);
+        });
       }
     }
     c.setLineDash([]);
@@ -640,8 +650,14 @@ export class Engine {
     if (g?.kind === 'move') { this.dragMove(g, w); return; }
     if (g?.kind === 'vertex') {
       const hit = this.pick(w, 10, { exclude: g.id });
-      const p = hit && hit.kind !== 'comp' ? hit.pt : w;
+      let p = hit && hit.kind !== 'comp' ? hit.pt : w;
       const cur = this.store.get(g.id, 'trace');
+      // Shift: 隣の折れ点に対して水平・垂直・45° に吸着
+      if (e.shiftKey && !hit && cur) {
+        const o = (g.orig as Ent<'trace'>).data.pts;
+        const nb = o[g.vtx - 1] ?? o[g.vtx + 1];
+        if (nb) p = G.constrain45(nb, p);
+      }
       if (cur) this.liveSet(cur, { ...cur.data, pts: cur.data.pts.map((q, i) => (i === g.vtx ? p : q)) });
       this.snap = hit ? hit.pt : null;
       return;
@@ -720,11 +736,17 @@ export class Engine {
       case 'select': {
         if (hit && hit.kind === 'vertex' && this.sel === hit.ent.id && !this.readonly) {
           this.gesture = { kind: 'vertex', id: hit.ent.id, vtx: hit.vtx!, orig: hit.ent };
+          this.selVtx = hit.vtx!;
+          this.request(); this.emitUi();
           return;
         }
+        const wasSel = this.sel;
+        if ((hit?.ent.id ?? null) !== this.sel) this.selVtx = null;
         this.sel = hit?.ent.id ?? null;
         this.selNet = hit ? netOf(hit.ent) : null;
         if (hit && !this.readonly && (hit.kind === 'node' || hit.kind === 'comp' || hit.kind === 'note')) this.startMove(hit.ent, w);
+        // 選んである配線の線の上を押したら、配線全体をドラッグで動かす（写真からの微妙なずれの調整）
+        else if (hit && !this.readonly && hit.kind === 'seg' && wasSel === hit.ent.id) this.startMove(hit.ent, w);
         else if (!hit && ptype === 'mouse') this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
         if (dbl && hit) { const n = netOf(hit.ent); if (n) this.zoomToNet(n); }
         this.request(); this.emitUi();
@@ -798,11 +820,13 @@ export class Engine {
         this.liveSet(o, { ...o.data, place: { ...o.data.place, origin: [o.data.place.origin[0] + dx, o.data.place.origin[1] + dy] } });
       } else if (o.kind === 'note') {
         this.liveSet(o, { ...o.data, at: [o.data.at[0] + dx, o.data.at[1] + dy] });
+      } else if (o.kind === 'trace' && id === g.ids[0]) {
+        this.liveSet(o, { ...o.data, pts: o.data.pts.map((q) => [q[0] + dx, q[1] + dy] as Pt) });
       }
     }
     for (const id of g.ids) {
       const o = g.orig.get(id)!;
-      if (o.kind !== 'trace') continue;
+      if (o.kind !== 'trace' || id === g.ids[0]) continue;
       const pts = o.data.pts.map((q) => {
         for (const [k, np] of moved) { const [x, y] = k.split(',').map(Number); if (G.dist(q, [x, y]) < 0.6) return np; }
         return q;
@@ -1047,6 +1071,40 @@ export class Engine {
     this.request(); this.emitUi();
   }
 
+  /** 選んだもの（配線の折れ点が選ばれていればその点）を d だけ動かす。矢印キーの微調整。 */
+  nudgeSelected(d: Pt) {
+    const e = this.sel ? this.store.get(this.sel) : undefined;
+    if (!e) return;
+    if (e.kind === 'trace' && this.selVtx !== null && e.data.pts[this.selVtx]) {
+      const pts = e.data.pts.map((q, i) => (i === this.selVtx ? [+(q[0] + d[0]).toFixed(1), +(q[1] + d[1]).toFixed(1)] as Pt : q));
+      this.store.transact((w) => w.put({ ...e, data: { ...e.data, pts } }));
+    } else if (e.kind === 'trace' || isNode(e) || e.kind === 'component' || e.kind === 'note') {
+      this.startMove(e, [0, 0]);
+      const g = this.gesture;
+      if (g?.kind !== 'move') return;
+      this.dragMove(g, d);
+      this.gesture = null;
+      this.commitLive(g.orig);
+    }
+    this.request(); this.emitUi();
+  }
+
+  /** 配線の角度を水平・垂直・45° にそろえる（octilinear）。そろえた本数を返す。 */
+  straighten(ids: string[]): { changed: number; skipped: number } {
+    let changed = 0, skipped = 0;
+    this.store.transact((w) => {
+      for (const id of ids) {
+        const t = this.store.get(id, 'trace');
+        if (!t) continue;
+        const r = octilinear(t.data.pts);
+        if (r.changed) { w.put({ ...t, data: { ...t.data, pts: r.pts } }); changed++; }
+        else skipped++;
+      }
+    });
+    this.request(); this.emitUi();
+    return { changed, skipped };
+  }
+
   deleteSelected() {
     const id = this.sel;
     if (!id || this.readonly) return;
@@ -1109,6 +1167,13 @@ export class Engine {
     if (k === 'Enter' && this.trace) { this.finishTrace(null); return; }
     if (k === 'Backspace' && (this.trace || this.comp)) { e.preventDefault(); this.backstep(); return; }
     if ((k === 'Delete' || k === 'Backspace') && this.sel) { e.preventDefault(); this.deleteSelected(); return; }
+    if (this.sel && !this.readonly && k.startsWith('Arrow')) {
+      e.preventDefault();
+      const s = e.shiftKey ? 5 : e.altKey ? 0.5 : 1;
+      const d: Pt = k === 'ArrowLeft' ? [-s, 0] : k === 'ArrowRight' ? [s, 0] : k === 'ArrowUp' ? [0, -s] : [0, s];
+      this.nudgeSelected(d);
+      return;
+    }
     const map: Record<string, Tool> = { v: 'select', t: 'trace', a: 'via', p: 'pad', k: 'link', u: 'component', c: 'paint', n: 'assign', r: 'align', m: 'note' };
     const tool = map[k.toLowerCase()];
     if (tool) { if (tool === 'component' && !this.comp) this.emitUi(); this.setTool(tool); return; }
