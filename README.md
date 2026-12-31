@@ -35,7 +35,7 @@ npm run typecheck
 
 ## API とローカル開発
 
-API は `api/`（Cloudflare Workers、TypeScript）。1 つの Worker が `/api/*`・`/auth/*` を処理し、それ以外は `app/dist` の静的ファイル（SPA）を返す。設定はルートの `wrangler.jsonc`、D1 の表は `migrations/`。ルートの一覧と入出力は `shared/src/api.ts`、構成と本番の準備は [docs/infra.md](docs/infra.md)。
+API は `api/`（Cloudflare Workers、TypeScript）。1 つの Worker が `/api/*`・`/auth/*` を処理し、それ以外は `app/dist` の静的ファイル（SPA）を返す。設定はルートの `wrangler.jsonc`、D1 の表は `migrations/`、D1・R2 そのものは `infra/`（Terraform。plan / apply は GitHub Actions から）。ルートの一覧と入出力は `shared/src/api.ts`、構成と本番の準備は [docs/infra.md](docs/infra.md)。
 
 ### 起動
 

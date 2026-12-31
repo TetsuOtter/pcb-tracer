@@ -52,7 +52,24 @@ flowchart LR
 
 ## 初めてのデプロイ
 
-前提: Cloudflare のアカウント、GitHub のアカウント、このリポジトリを手元に `npm ci` 済み。
+資源（D1・R2）は Terraform（`infra/`）、プログラムと D1 の表は Wrangler が受け持つ。どちらも GitHub Actions から実行し、手元では Cloudflare を変える操作をしない（`wrangler login` も要らない）。
+
+| ジョブ | ワークフロー | environment | いつ |
+|---|---|---|---|
+| `terraform plan`：差分を PR のコメントと Job summary に出す（更新のたびに書き換え） | `infra.yml` | `infra-plan` | `infra/`・ワークフロー・`mise.toml` を変える PR（フォークからは走らない） |
+| `infra-plan`：plan を作り Job summary に出す | `deploy.yml` | `infra-plan`（読み取り専用の鍵） | main への push・手動実行 |
+| `infra-apply`：その plan だけを apply | `deploy.yml` | `infra-apply`（承認が要る。main だけ） | plan に変更があったとき |
+| `deploy`：テスト → ビルド → migration → `wrangler deploy` | `deploy.yml` | `production`（承認なし。main だけ） | plan に変更が無かったとき、または apply の後 |
+
+承認する人は、実行画面の Job summary で plan を見てから `infra-apply` を承認する（Review deployments）。拒否すればデプロイもしない。承認した plan の後に状態が変わっていたら、apply は「古い plan」として失敗する（もう一度流して plan を作り直す）。
+
+鍵は environment ごとに分け、ジョブに要るものだけを渡す。
+
+| environment | Cloudflare の API トークン | Terraform の状態（R2） | ほか |
+|---|---|---|---|
+| `infra-plan` | 読み取り専用 | 読み取り専用（同じトークンから計算） | — |
+| `infra-apply` | D1・R2 の書き込み | 読み書き（同じトークンから計算） | — |
+| `production` | Worker のデプロイ・D1 の migration | — | Worker の秘密の値 |
 
 ### 1. GitHub OAuth App を作る
 
@@ -65,61 +82,78 @@ GitHub → Settings → Developer settings → OAuth Apps → New OAuth App。
 | Authorization callback URL | 上と同じオリジン + `/auth/callback` |
 
 作ったら Client ID を控え、Generate a new client secret で secret を作って控える。
-workers.dev のサブドメインが分からないうちは仮の値で作り、手順 6 の後で直してよい。
+workers.dev のサブドメインが分からないうちは仮の値で作り、手順 5 の後で直してよい。
 
-### 2. Cloudflare にログインする（手元）
+### 2. R2 を有効にし、Terraform の状態用のバケットを作る（ダッシュボード）
 
-```sh
-npx wrangler login
-```
+1. R2 を初めて使うときは有効にする（支払い方法の登録が要る。無料枠の中なら請求はない）
+2. R2 → Create bucket で `pcb-tracer-tfstate` を作る（Location は Asia-Pacific）。Terraform の状態を置くだけのバケットで、Terraform 自身は管理しない
+R2 用の API トークンは別に作らない。Terraform の状態の鍵（S3 互換 API の Access Key ID と Secret Access Key）は、手順 3 の plan 用・apply 用のトークンから `scripts/set-secrets.sh` が計算して入れる（Access Key ID はトークンの ID、Secret Access Key はトークンの値の SHA-256。[R2 の資料](https://developers.cloudflare.com/r2/api/tokens/)の「Get S3 API credentials from an API token」）。
 
-### 3. D1 と R2 を作る
+### 3. Cloudflare の API トークンを作る（ダッシュボード）
 
-```sh
-npx wrangler d1 create pcb-tracer
-# 表示された database_id を wrangler.jsonc の d1_databases[0].database_id に書く（TODO の行）
-npx wrangler r2 bucket create pcb-tracer-photos
-```
+My Profile → API Tokens → Create Token → Create Custom Token で 3 つ作る。Account は自分のものだけにする。
 
-R2 を初めて使うときは、ダッシュボードで R2 を有効にする（支払い方法の登録が要る。無料枠の中なら請求はない）。
+| 権限 | plan 用 | apply 用 | デプロイ用 |
+|---|---|---|---|
+| Account / Workers Scripts | — | — | Edit |
+| Account / D1 | Read | Edit | Edit（migration） |
+| Account / Workers R2 Storage | Read | Edit | — |
+| Account / Account Settings | Read | Read | Read |
 
-### 4. secret を入れる
+カスタムドメインを使うなら、デプロイ用に Zone / Workers Routes / Edit も足す。
 
-```sh
-npx wrangler secret put GITHUB_CLIENT_ID
-npx wrangler secret put GITHUB_CLIENT_SECRET
-openssl rand -base64 32 | npx wrangler secret put SIGNING_KEY
-# 任意: 招待で GitHub API の上限（60 回/時）を超えそうなら、権限なしの fine-grained PAT
-npx wrangler secret put GITHUB_TOKEN
-```
+### 4. GitHub の environment に入れる
 
-Worker がまだ無いと `secret put` は Worker を作るか聞いてくるので、作ってよい。
+environment（リポジトリ → Settings → Environments）はもう作ってある。
 
-### 5. 表を作る
+- `infra-plan`：保護なし（PR の plan でも使う。フォークからの PR には secret は渡らない）
+- `infra-apply`：Required reviewers（リポジトリの持ち主）、Deployment branches は main だけ
+- `production`：Deployment branches は main だけ
 
-```sh
-npx wrangler d1 migrations apply DB --remote
-```
-
-### 6. デプロイする
+値は `scripts/set-secrets.sh` で入れる（自分の端末で実行する。入力は画面に出ず、gh へは標準入力で渡す）。
 
 ```sh
-npm run deploy     # ビルド → migration → wrangler deploy
+scripts/set-secrets.sh            # 足りないものだけ、作る操作（トークン 1 つなど）ごとに聞く。入力欄で ? を入れると作り方を出す
+scripts/set-secrets.sh --check    # 何が入っているかの一覧（値は表示しない）
+scripts/set-secrets.sh --guide    # 全部の作り方を出すだけ
+scripts/set-secrets.sh --all      # 入れ済みのものも聞き直す（鍵の入れ替え。空のまま Enter で飛ばす）
 ```
 
-表示された `https://pcb-tracer.<サブドメイン>.workers.dev` を開き、GitHub でログインできることを確かめる。OAuth App の URL を仮にしていたら、ここで直す。
+一覧は次の通り。
 
-### 7. GitHub Actions からデプロイする（任意）
+| Secret | `infra-plan` | `infra-apply` | `production` |
+|---|---|---|---|
+| `CLOUDFLARE_API_TOKEN` | plan 用 | apply 用 | デプロイ用 |
+| `CLOUDFLARE_ACCOUNT_ID` | アカウント ID | アカウント ID | アカウント ID |
+| `TFSTATE_R2_ACCESS_KEY_ID` | plan 用トークンの ID（自動） | apply 用トークンの ID（自動） | — |
+| `TFSTATE_R2_SECRET_ACCESS_KEY` | plan 用トークンの SHA-256（自動） | apply 用トークンの SHA-256（自動） | — |
+| `OAUTH_GITHUB_CLIENT_ID` | — | — | 手順 1 の Client ID |
+| `OAUTH_GITHUB_CLIENT_SECRET` | — | — | 手順 1 の client secret |
+| `SIGNING_KEY` | — | — | `openssl rand -base64 32`（入れ済み） |
+| `INVITE_GITHUB_TOKEN` | — | — | 任意。招待で GitHub API の上限（60 回/時）を超えそうなら、権限なしの fine-grained PAT |
 
-`.github/workflows/deploy.yml` が main への push（と手動実行）でテスト → ビルド → migration → デプロイを行う。
+アカウント ID はダッシュボードの右側に出る。GitHub は `GITHUB_` で始まる secret 名を使えないので、OAuth App の値は `OAUTH_` を付けて入れる。`deploy.yml` が Worker の `GITHUB_CLIENT_ID` などに付け替えて `wrangler deploy --secrets-file` で渡す（渡した値は Cloudflare 側に残り、ファイルは runner からすぐ消す）。
 
-1. Cloudflare のダッシュボード → My Profile → API Tokens → Create Token →「Edit Cloudflare Workers」テンプレートに、権限「Account / D1 / Edit」を足して作る
-2. GitHub のリポジトリ → Settings → Environments に `production` を作り、secret に `CLOUDFLARE_API_TOKEN`（上のトークン）と `CLOUDFLARE_ACCOUNT_ID`（ダッシュボードの右側に出るアカウント ID）を入れる
+### 5. デプロイする
 
-Worker の secret（手順 4）は Cloudflare 側に残るので、Actions に入れる必要はない。
-Actions を使わないなら、`deploy.yml` を消すか、main への push で失敗するのを無視する。
+main に push する。初回は plan に D1 の取り込みと写真のバケットの作成が出るので、Job summary を確かめて `infra-apply` を承認する。続けて `deploy` が走る。
 
-### 8. カスタムドメイン（任意）
+初回の apply は、`wrangler d1 create` で先に作った D1（`infra/main.tf` の `import`）を取り込み、写真のバケット `pcb-tracer-photos` を作る。D1 と写真のバケットは `prevent_destroy` なので、Terraform からは消せない（消すなら設定から外してから）。
+
+ログに出る `https://pcb-tracer.<サブドメイン>.workers.dev` を開き、GitHub でログインできることを確かめる。OAuth App の URL を仮にしていたら、ここで直す。
+
+### 6. 手元で infra/ を変えるとき
+
+```sh
+mise install                                   # terraform も入る
+terraform -chdir=infra init -backend=false     # 状態には触れない
+terraform -chdir=infra fmt && terraform -chdir=infra validate
+```
+
+plan は PR を出すと `infra.yml` が出す。provider の版を上げたら `terraform -chdir=infra providers lock -platform=linux_amd64 -platform=darwin_arm64` で `.terraform.lock.hcl` を更新してコミットする。
+
+### 7. カスタムドメイン（任意）
 
 ドメインを Cloudflare に置いているなら、`wrangler.jsonc` に
 
@@ -127,11 +161,11 @@ Actions を使わないなら、`deploy.yml` を消すか、main への push で
 "routes": [{ "pattern": "pcb.example.com", "custom_domain": true }]
 ```
 
-を足してデプロイする。OAuth App の Homepage URL と callback URL も新しいドメインに直す。workers.dev を止めるなら `"workers_dev": false`。
+を足して main に push する。OAuth App の Homepage URL と callback URL も新しいドメインに直す。workers.dev を止めるなら `"workers_dev": false`。
 
 ## 運用
 
 - **migration**: 表を変えるときは `migrations/0002_….sql` を足す（適用済みのファイルは書き換えない）。デプロイは migration → Worker の順なので、migration は古い Worker でも動く形（表・列・索引の追加）にする。列を消すのは、それを使わない Worker を出した後の別の migration で
 - **バックアップ**: D1 は Time Travel で過去の任意の時点に戻せる（Free は 7 日、Paid は 30 日。`npx wrangler d1 time-travel restore`）。手元に取るなら `npx wrangler d1 export pcb-tracer --remote --output backup.sql`。R2 の写真は削除すると戻せない
 - **ログ**: `npx wrangler tail`、またはダッシュボードの Workers Logs（`observability.enabled`）
-- **鍵の入れ替え**: `GITHUB_CLIENT_SECRET` は GitHub で新しい secret を作り `wrangler secret put` で入れてから古いものを消す。`SIGNING_KEY` は入れ替えた時点で、発行済みの写真の書き込み用 URL（最長 15 分）とログイン途中の state が無効になる（セッションと写真の読み出し URL は影響を受けない）
+- **鍵の入れ替え**: `GITHUB_CLIENT_SECRET` は GitHub で新しい secret を作り、production environment の `OAUTH_GITHUB_CLIENT_SECRET` を差し替えて Deploy を流してから古いものを消す。`SIGNING_KEY` は入れ替えた時点で、発行済みの写真の書き込み用 URL（最長 15 分）とログイン途中の state が無効になる（セッションと写真の読み出し URL は影響を受けない）

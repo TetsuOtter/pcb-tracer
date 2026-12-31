@@ -1,5 +1,8 @@
 name: Deploy
 
+# main への push ごとに:
+#   infra-plan（読み取り専用の鍵）→ 変更があれば infra-apply（承認を待ち、その plan だけを apply）→ deploy
+# 承認する人は、実行画面の Job summary で plan を見てから infra-apply を承認する。
 on:
   push:
     branches: [main]
@@ -17,10 +20,104 @@ permissions:
   contents: read
 
 jobs:
+  # Cloudflare の資源（D1・R2）の差分。読み取り専用の鍵で、何も変えない。
+  infra-plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 読み取り専用の鍵を置く environment（docs/infra.md）。
+    environment: infra-plan
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.TFSTATE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TFSTATE_R2_SECRET_ACCESS_KEY }}
+      TF_IN_AUTOMATION: '1'
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - run: >-
+          terraform init -input=false
+          -backend-config="bucket=pcb-tracer-tfstate"
+          -backend-config="endpoints={s3=\"https://${TF_VAR_account_id}.r2.cloudflarestorage.com\"}"
+      # 状態の鍵は読み取り専用なのでロックは取らない。apply 側はロックを取り、
+      # plan の後に状態が変わっていれば「古い plan」として apply が失敗する。
+      - id: plan
+        run: |
+          set +e
+          terraform plan -input=false -lock=false -detailed-exitcode -out=tfplan
+          code=$?
+          set -e
+          if [ "$code" = 1 ]; then exit 1; fi
+          if [ "$code" = 2 ]; then echo "changes=true" >> "$GITHUB_OUTPUT"; else echo "changes=false" >> "$GITHUB_OUTPUT"; fi
+          {
+            echo "## terraform plan"
+            if [ "$code" = 2 ]; then echo "変更あり。下を確かめてから infra-apply を承認する。"; else echo "変更なし（apply は飛ばして、そのままデプロイする）。"; fi
+            echo '```'
+            terraform show -no-color tfplan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # public repo の artifact は誰でも取れる。plan に秘密の値は入らない（鍵は環境変数で渡す）が、保存は最短の 1 日にする。
+      - if: steps.plan.outputs.changes == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tfplan
+          path: infra/tfplan
+          retention-days: 1
+          if-no-files-found: error
+
+  # 人が見た plan だけを apply する。
+  infra-apply:
+    needs: infra-plan
+    if: needs.infra-plan.outputs.changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 書き込みできる Terraform の鍵を置く environment。Required reviewers で承認を待つ（docs/infra.md）。
+    environment: infra-apply
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      TF_VAR_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.TFSTATE_R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TFSTATE_R2_SECRET_ACCESS_KEY }}
+      TF_IN_AUTOMATION: '1'
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tfplan
+          path: infra
+      - run: >-
+          terraform init -input=false
+          -backend-config="bucket=pcb-tracer-tfstate"
+          -backend-config="endpoints={s3=\"https://${TF_VAR_account_id}.r2.cloudflarestorage.com\"}"
+      # plan に出たものだけを適用する（承認した内容と違うものは入らない）。
+      - run: terraform apply -input=false -lock-timeout=5m tfplan
+
   deploy:
+    needs: [infra-plan, infra-apply]
+    # 資源が infra/ の通りのときだけデプロイする: plan で変更が無かったか、apply が成功したとき。
+    # （apply の承認が拒否・保留されたら、デプロイもしない）
+    if: >-
+      !cancelled() &&
+      ((needs.infra-plan.result == 'success' && needs.infra-plan.outputs.changes == 'false') ||
+       needs.infra-apply.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # リポジトリの Settings → Environments に production を作り、secret をそこに置く（docs/infra.md）。
+    # デプロイ用の鍵と Worker の秘密の値を置く environment。承認は付けない（main だけ）。
     environment: production
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -37,4 +134,24 @@ jobs:
       # 新しいコードが新しい列・表を前提にするので、Worker より先に migration を流す。
       # migration は前のコードでも動く形（列・表の追加だけ）で書く（docs/infra.md）。
       - run: npx wrangler d1 migrations apply DB --remote
-      - run: npx wrangler deploy
+      # Worker の秘密の値は production environment から渡す（手元で wrangler secret put はしない）。
+      # 書き出したファイルは runner の一時領域にだけ置き、デプロイ後に消す。
+      - name: Deploy
+        env:
+          GITHUB_CLIENT_ID: ${{ secrets.OAUTH_GITHUB_CLIENT_ID }}
+          GITHUB_CLIENT_SECRET: ${{ secrets.OAUTH_GITHUB_CLIENT_SECRET }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          GITHUB_TOKEN_FOR_INVITE: ${{ secrets.INVITE_GITHUB_TOKEN }}
+        run: |
+          f="$RUNNER_TEMP/secrets.json"
+          trap 'rm -f "$f"' EXIT
+          node -e '
+            const e = process.env, o = {};
+            for (const k of ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "SIGNING_KEY"]) {
+              if (!e[k]) { console.error("secret " + k + " が production environment にない"); process.exit(1); }
+              o[k] = e[k];
+            }
+            if (e.GITHUB_TOKEN_FOR_INVITE) o.GITHUB_TOKEN = e.GITHUB_TOKEN_FOR_INVITE;
+            require("fs").writeFileSync(process.argv[1], JSON.stringify(o), { mode: 0o600 });
+          ' "$f"
+          npx wrangler deploy --secrets-file "$f"
