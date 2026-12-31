@@ -1,3 +1,5 @@
 [tools]
 # wrangler・Miniflare（workerd）が対応する LTS にそろえる（.github/workflows も同じ版）。
 node = "22"
+# infra/（Cloudflare の D1・R2）を管理する。
+terraform = "1.17"
