@@ -64,8 +64,10 @@ kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 3
 .ed-status { display: flex; gap: 14px; padding: 3px 10px; background: var(--panel); border-top: 1px solid var(--line); color: var(--mut); font-size: 12px; padding-bottom: max(3px, env(safe-area-inset-bottom)); }
 .actionbar { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 5; display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; max-width: 96%;
   background: #1e2127e0; border: 1px solid var(--line); border-radius: 10px; padding: 6px; }
-.hint-bubble { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 5; background: #2d3d55ee; border-radius: 8px; padding: 6px 12px; pointer-events: none; }
-.toast { position: absolute; top: 50px; left: 50%; transform: translateX(-50%); z-index: 6; background: #333a46f0; border-radius: 8px; padding: 6px 12px; pointer-events: none; }
+.vp-top { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 6; width: max-content; max-width: 96%; display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: none; }
+.hint-bubble { background: #2d3d55ee; border-radius: 8px; padding: 6px 12px; }
+.toast { background: #333a46f0; border-radius: 8px; padding: 6px 12px; }
+.linkbar { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px; max-height: 30vh; overflow: auto; background: #1e2127e0; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; pointer-events: auto; }
 .photo-detail { margin: 8px 0; padding: 6px; background: var(--panel2); border-radius: 6px; } .photo-detail summary { cursor: pointer; }
 .modal-bg { position: fixed; inset: 0; background: #0009; z-index: 20; display: grid; place-items: center; }
 .modal { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; width: min(560px, 94vw); max-height: 90vh; overflow: auto; }
@@ -133,3 +135,6 @@ table.tokens { width: 100%; border-collapse: collapse; font-size: 13px; }
 table.tokens th, table.tokens td { text-align: left; padding: 6px 6px; border-bottom: 1px solid #2a303c; }
 code.token.big { font-size: 20px; letter-spacing: 2px; }
 .nudge { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.line-solid, .line-dotted { position: relative; }
+.line-solid::after, .line-dotted::after { content: ''; position: absolute; left: 0; right: 0; bottom: -3px; border-bottom: 3px solid currentColor; }
+.line-dotted::after { border-bottom-style: dotted; }

@@ -1,6 +1,6 @@
 import type { Pt } from '@pcb-tracer/shared';
 import type { AnyEnt, BoardStore, Writer } from '../data/board-store';
-import { endPos, isNode, mergeNets, netOf, pruneEmptyNets, withNet } from './model';
+import { endPos, isNode, mergeNets, netOf, pruneEmptyNets, withNet, type NodeEnt } from './model';
 
 /*
  * 電気的につながっているもの（配線・結線・ビア・ピン）を、形から辿る。
@@ -26,8 +26,8 @@ function distSeg(p: Pt, a: Pt, b: Pt): number {
   return Math.hypot(p[0] - a[0] - vx * t, p[1] - a[1] - vy * t);
 }
 
-/** start からつながっている entity の id（start を含む）。 */
-export function connectedIds(store: Pick<BoardStore, 'values' | 'get'>, start: string[]): Set<string> {
+/** start からつながっている entity の id（start を含む）。through が偽のものは、含めるがその先へは進まない。 */
+export function connectedIds(store: Pick<BoardStore, 'values' | 'get'>, start: string[], through: (e: AnyEnt) => boolean = () => true): Set<string> {
   const all = [...store.values()];
   // 空間の格子（ビア・ピンの位置、配線の線分）
   const grid = new Map<string, Item[]>();
@@ -118,9 +118,20 @@ export function connectedIds(store: Pick<BoardStore, 'values' | 'get'>, start: s
   for (const id of queue) seen.add(id);
   while (queue.length) {
     const id = queue.pop()!;
+    if (!through(store.get(id)!)) continue;
     for (const n of neighbours(id)) if (!seen.has(n)) { seen.add(n); queue.push(n); }
   }
   return seen;
+}
+
+/**
+ * 配線をたどって着くピン・ビア（結線の端の候補）。at に近い順。
+ * ビアの先や結線の先までは進まない。GND のような大きなネットで、離れた場所のピンまで候補に並ぶため。
+ */
+export function traceEndNodes(store: Pick<BoardStore, 'values' | 'get'>, trace: string, at: Pt): NodeEnt[] {
+  const d = (n: NodeEnt) => Math.hypot(n.data.x - at[0], n.data.y - at[1]);
+  return [...connectedIds(store, [trace], (e) => e.kind === 'trace')]
+    .map((id) => store.get(id)).filter(isNode).sort((a, b) => d(a) - d(b));
 }
 
 /**

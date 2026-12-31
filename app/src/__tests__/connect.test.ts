@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
 import { LocalSource } from '../data/local';
 import { BoardStore, type AnyEnt } from '../data/board-store';
-import { connectedIds, spreadNet } from '../editor/connect';
+import { connectedIds, spreadNet, traceEndNodes } from '../editor/connect';
 import { netOf } from '../editor/model';
 
 const LAYERS = [{ id: 'L1', name: '表', side: 'top' as const, color: '#f00' }, { id: 'L2', name: '裏', side: 'bottom' as const, color: '#00f' }];
@@ -40,6 +40,15 @@ describe('つないだ先へネットを広げる', () => {
     const st = await storeWith([...board(), link('k1', 't1', 1, [50, 0], 't2', 0, [80, 0])]);
     const c = connectedIds(st, ['pA']);
     expect([...c].sort()).toEqual(['k1', 'pA', 't1', 't2', 't3', 't4', 'v1']);
+  });
+
+  it('配線の先のピン・ビアを近い順に挙げ、ビアや結線の先は挙げない', async () => {
+    const st = await storeWith([...board(), pad('pC', 120, 60, null), pad('pD', 100, 30, null), link('k1', 't1', 1, [50, 0], 't2', 0, [80, 0])]);
+    const ids = (t: string, at: [number, number]) => traceEndNodes(st, t, at).map((n) => n.id);
+    expect(ids('t2', [118, 0])).toEqual(['v1', 'pD']);
+    expect(ids('t2', [100, 20])).toEqual(['pD', 'v1']);
+    expect(ids('t1', [25, 0])).toEqual(['pA']);
+    expect(ids('tX', [50, 20])).toEqual([]);
   });
 
   it('結線でつなぐと、その先の線全部に同じネットが付く', async () => {

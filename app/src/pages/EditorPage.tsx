@@ -15,6 +15,15 @@ import { TAG_COLORS, mergeNets, netMembers, netOf, newNetEnt, pruneEmptyNets } f
 import { drawKnownLinks, exportNetlist, importNetlist, parseNetlist, type ImportResult } from '../editor/netlist';
 import { footprintError, type FullSpec } from '../editor/footprint';
 
+/** 紛らわしい道具の説明（ボタンの title と、道具を選んだときの案内）。 */
+const TOOL_HINT: Partial<Record<Tool, string>> = {
+  trace: '配線（実線）：写真に見えている銅箔をなぞります',
+  link: '結線（点線）：写真では見えないつながりを、ピン・ビアどうしで結びます',
+};
+
+/** ボタンの文字の下に出しておく線の見本。title はタッチ端末では見えず、選んだあとの案内では選ぶ前に見分けられないため。 */
+const TOOL_LINE: Partial<Record<Tool, string>> = { trace: 'line-solid', link: 'line-dotted' };
+
 const TOOLS: Array<[Tool, string, string]> = [
   ['select', '選択', 'V'], ['trace', '配線', 'T'], ['via', 'ビア', 'A'], ['pad', 'ピン', 'P'], ['link', '結線', 'K'],
   ['component', '部品', 'U'], ['assign', 'ネット割当', 'N'], ['align', '位置合わせ', 'R'], ['note', 'メモ', 'M'],
@@ -90,8 +99,8 @@ function TopBar({ eng, project, board, src, pid, onBoard, drawer, onDrawer }: { 
       </select>
       <div className="tools">
         {TOOLS.filter(([t]) => !ro || t === 'select').map(([t, label, key]) => (
-          <button key={t} className={'btn tool' + (eng.tool === t ? ' on' : '')} title={`${label} (${key})`}
-            onClick={() => { if (t === 'component') { eng.setTool('component'); } else eng.setTool(t); }}>{label}</button>
+          <button key={t} className={'btn tool' + (eng.tool === t ? ' on' : '')} title={`${TOOL_HINT[t] ?? label} (${key})`}
+            onClick={() => { if (t === 'component') { eng.setTool('component'); } else eng.setTool(t); }}><span className={TOOL_LINE[t]}>{label}</span></button>
         ))}
       </div>
       <select className="layer-sel" value={eng.activeLayer} title="描く層 (L)" onChange={(e) => { eng.activeLayer = e.target.value; eng.request(); eng.emitUi(); }}>
@@ -366,7 +375,7 @@ function Props({ eng, e }: { eng: Engine; e: AnyEnt }) {
         <option value="__new">＋ 新しいネット</option>
       </select></div>
   );
-  const name = { trace: '配線', via: 'ビア', pad: 'ピン', link: '結線（見えない区間）', component: '部品', net: 'ネット', photo: '写真', note: '吹き出しメモ' }[e.kind];
+  const name = { trace: '配線（写真に見える銅箔）', via: 'ビア', pad: 'ピン', link: '結線（見えない区間）', component: '部品', net: 'ネット', photo: '写真', note: '吹き出しメモ' }[e.kind];
   return (
     <div>
       <div className="mut small">{name}</div>
@@ -445,12 +454,21 @@ function Props({ eng, e }: { eng: Engine; e: AnyEnt }) {
 
 /* ================= 画面上の操作ボタン（タッチ・Pencil 用） ================= */
 function Overlay({ eng }: { eng: Engine }) {
-  const busy = eng.trace || eng.linkStart || eng.comp || eng.alignPend;
-  const prompt = eng.comp ? `押す場所：${eng.compPrompt()}` : eng.alignPend ? 'この写真の上で、同じ点を押してください' : eng.linkStart ? '結線のもう一方の端（ビア・ピン・配線の頂点）を押してください' : eng.trace ? 'ビア・ピン・配線に着くと自動で確定します' : '';
+  const cands = eng.linkCandidates();
+  const busy = eng.trace || eng.linkStart || eng.linkPick || eng.comp || eng.alignPend;
+  const prompt = eng.comp ? `押す場所：${eng.compPrompt()}` : eng.alignPend ? 'この写真の上で、同じ点を押してください' : cands.length ? 'この配線の先の、どれと結びますか？（画面の番号の印を押しても選べます）' : eng.linkStart ? 'もう一方の端のピン・ビアを押してください（配線を押すと、その先のピン・ビアから選べます）' : eng.trace ? 'ビア・ピン・配線に着くと自動で確定します' : TOOL_HINT[eng.tool] ?? '';
   return (
     <>
-      {prompt && <div className="hint-bubble">{prompt}</div>}
-      {eng.message && <div className="toast">{eng.message}</div>}
+      <div className="vp-top">
+        {prompt && <div className="hint-bubble">{prompt}</div>}
+        {eng.tool === 'link' && !eng.readonly && (
+          <div className="linkbar">
+            {cands.map((n, i) => <button key={n.id} className="btn small" onClick={() => eng.linkTo(n.id)}><b>{i + 1}</b> {eng.displayLabel(n) || (n.kind === 'via' ? 'ビア' : 'ピン')}</button>)}
+            <label title="これから引く結線に付ける根拠。引いたあとも、結線を選べば右の欄で変えられます">根拠 <select value={eng.linkConf} onChange={(ev) => eng.setLinkConf(ev.target.value as Confidence)}>{CONFIDENCES.map((c) => <option key={c} value={c}>{c || '（未設定）'}</option>)}</select></label>
+          </div>
+        )}
+        {eng.message && <div className="toast">{eng.message}</div>}
+      </div>
       <div className="actionbar">
         {busy && <button className="btn" onClick={() => (eng.trace ? eng.finishTrace(null) : eng.cancel())}>{eng.trace ? '確定' : '完了'}</button>}
         {(eng.trace || eng.comp?.clicks.length) && <button className="btn" onClick={() => eng.backstep()}>1 点戻す</button>}
@@ -592,8 +610,8 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
       <div className="help small">
         <p><b>表示</b>：ホイール・ピンチで拡大縮小。空き場所のドラッグ、右ドラッグ、Space＋ドラッグ、指 1 本で画面移動。<kbd>F</kbd> で全体。</p>
         <p><b>写真</b>：<kbd>Tab</kbd>／<kbd>⇧Tab</kbd>（画面下の ◀▶）で 1 枚ずつ表示、<kbd>`</kbd> で全部。1 枚表示中に <kbd>Space</kbd>（画面下の「見比べ」）を押している間は直前の写真。表と裏の見比べに使います。1 枚表示にすると、描く層もその写真の面に切り替わります。</p>
-        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定（折れ点のドラッグでも）。選んだ配線・ビアは矢印キーで 1 ずつ動かせます（折れ点を押すとその点だけ。<kbd>⇧</kbd> で 5）。配線は写真で見える銅箔をなぞる線なので、どの層も実線（縁取りの色が層の色）。</p>
-        <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。つなぐと、その先につながっている線にも同じネットが付きます（別のネットに当たったら統合するか聞きます）。点線の直線で描きます（実測は点が細かい）。端は 2 つとも、ビア・ピン・配線の頂点に付けます。部品やビアを動かすと追従します。</p>
+        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定（折れ点のドラッグでも）。選んだ配線・ビアは矢印キーで 1 ずつ動かせます（折れ点を押すとその点だけ。<kbd>⇧</kbd> で 5）。端がビア・ピンの丸の中にあるときは、先に線を押して配線を選ぶと、白い四角の端をつかめます。配線は写真で見える銅箔をなぞる線なので、どの層も実線（縁取りの色が層の色）。</p>
+        <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。つなぐと、その先につながっている線にも同じネットが付きます（別のネットに当たったら統合するか聞きます）。点線の直線で描きます（実測は点が細かい）。端は 2 つとも、ピンかビアです。配線を押すと、その先につながっているピン・ビアから選べます（1 つだけなら自動で決まります）。根拠は画面上のプルダウンで選んでおくと、次に変えるまで同じものが付きます。部品やビアを動かすと追従します。</p>
         <p><b>部品 U</b>：IC・コネクタなどを置いて、全ピンを並べます。ネットリスト（CSV）を取り込むと、ピンにネットが付き、「既知のつながりを結線で引く」で一覧表の配線が全部画面に出ます。</p>
         <p><b>ビア A・ピン P</b>：置くだけ。ピンには「IC1-50 /CS0」のように名前を付けられます。ビア・ピンの印の色（表と裏の対応を示す用）は、選んだあと右の「色」で付けます。<b>ネット割当 N</b>：右でネットを選んでから押す。つながっている先の線にも同じネットが付きます。</p>
         <p><b>層ごとの表示</b>：画面下のボタン（<kbd>S</kbd>）で、表示する配線を 全層 → 1 層目 → 2 層目 → … と切り替えます（2 層なら 両面／表だけ／裏だけ。多層基板では内層も 1 つずつ）。1 層だけにすると、描く層もその層になります。左の層の一覧でも、層ごとに表示を切り替えられます。</p>
