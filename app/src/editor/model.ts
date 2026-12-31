@@ -15,6 +15,13 @@ export function isNode(e: AnyEnt | undefined): e is NodeEnt {
   return !!e && (e.kind === 'pad' || e.kind === 'via');
 }
 
+/** ビア・ピンの、画面に描く半径。大きさを決めていない部品のピンは、部品のピッチから決める。 */
+export function nodeRadius(store: { get(id: string): AnyEnt | undefined }, n: NodeEnt): number {
+  if (n.data.r !== null) return n.data.r;
+  const comp = n.kind === 'pad' && n.data.comp ? store.get(n.data.comp) : undefined;
+  return comp?.kind === 'component' ? comp.data.place.scale * 0.32 : 8;
+}
+
 export function netOf(e: AnyEnt | undefined): string | null {
   if (!e) return null;
   switch (e.kind) {

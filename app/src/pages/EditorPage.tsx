@@ -13,7 +13,8 @@ import { Engine, type Tool } from '../editor/engine';
 import * as G from '../editor/geom';
 import { TAG_COLORS, mergeNets, netMembers, netOf, newNetEnt, pruneEmptyNets } from '../editor/model';
 import { drawKnownLinks, exportNetlist, importNetlist, parseNetlist, type ImportResult } from '../editor/netlist';
-import { footprintError, type FullSpec } from '../editor/footprint';
+import { flipSide, isTempRef, renamePin, startAt, withPins, type Shape } from '../editor/component';
+import { footprintError, spanPin, type FullSpec } from '../editor/footprint';
 
 /** 紛らわしい道具の説明（ボタンの title と、道具を選んだときの案内）。 */
 const TOOL_HINT: Partial<Record<Tool, string>> = {
@@ -100,7 +101,7 @@ function TopBar({ eng, project, board, src, pid, onBoard, drawer, onDrawer }: { 
       <div className="tools">
         {TOOLS.filter(([t]) => !ro || t === 'select').map(([t, label, key]) => (
           <button key={t} className={'btn tool' + (eng.tool === t ? ' on' : '')} title={`${TOOL_HINT[t] ?? label} (${key})`}
-            onClick={() => { if (t === 'component') { eng.setTool('component'); } else eng.setTool(t); }}><span className={TOOL_LINE[t]}>{label}</span></button>
+            onClick={() => eng.setTool(t)}><span className={TOOL_LINE[t]}>{label}</span></button>
         ))}
       </div>
       <select className="layer-sel" value={eng.activeLayer} title="描く層 (L)" onChange={(e) => { eng.activeLayer = e.target.value; eng.request(); eng.emitUi(); }}>
@@ -118,7 +119,6 @@ function TopBar({ eng, project, board, src, pid, onBoard, drawer, onDrawer }: { 
       {dlg === 'netlist' && <NetlistDialog eng={eng} board={board} onClose={() => setDlg('')} />}
       {dlg === 'layers' && <LayersDialog board={board} onClose={() => setDlg('')} onSave={async (layers) => { const b = await src.updateBoard(pid, board.id, { layers }); onBoard(b); setDlg(''); }} />}
       {dlg === 'help' && <HelpDialog onClose={() => setDlg('')} />}
-      {eng.tool === 'component' && !eng.comp && !ro && <ComponentDialog eng={eng} />}
     </div>
   );
 }
@@ -382,7 +382,7 @@ function Props({ eng, e }: { eng: Engine; e: AnyEnt }) {
       {(e.kind === 'via' || e.kind === 'pad') && !(e.kind === 'pad' && e.data.comp) && (
         <div className="field"><label>名前</label><input key={e.id} defaultValue={e.data.label} placeholder="例: IC1-50 /CS0" disabled={ro} onBlur={(ev) => ev.target.value.trim() !== e.data.label && put({ label: ev.target.value.trim() })} /></div>
       )}
-      {e.kind === 'pad' && e.data.comp && <div className="field"><label>ピン</label><span>{eng.displayLabel(e)}</span></div>}
+      {e.kind === 'pad' && e.data.comp && <PinNumber eng={eng} p={e} />}
       {netSel}
       {e.kind === 'trace' && (
         <div className="field"><label>層</label><select value={e.data.layer} disabled={ro} onChange={(ev) => put({ layer: ev.target.value })}>{eng.board.layers.map((l: Layer) => <option key={l.id} value={l.id}>{l.name}</option>)}</select></div>
@@ -432,14 +432,10 @@ function Props({ eng, e }: { eng: Engine; e: AnyEnt }) {
       )}
       {e.kind === 'component' && (
         <>
-          <div className="field"><label>部品番号</label><input key={e.id} defaultValue={e.data.ref} disabled={ro} onBlur={(ev) => ev.target.value.trim() && ev.target.value.trim() !== e.data.ref && put({ ref: ev.target.value.trim() })} /></div>
+          <div className="field"><label>部品番号</label><input key={e.id + e.data.ref} defaultValue={isTempRef(e.data.ref) ? '' : e.data.ref} placeholder={isTempRef(e.data.ref) ? `未入力（仮に ${e.data.ref}）。例: IC1` : ''} disabled={ro} onBlur={(ev) => { if (!eng.renameComponent(e.id, ev.target.value.trim())) ev.target.value = isTempRef(e.data.ref) ? '' : e.data.ref; }} /></div>
           <div className="field"><label>型番</label><input key={e.id + 'v'} defaultValue={e.data.value} disabled={ro} onBlur={(ev) => ev.target.value !== e.data.value && put({ value: ev.target.value })} /></div>
           <div className="mut small">{e.data.footprint.kind.toUpperCase()} {e.data.footprint.pins} ピン{e.data.place.mirror ? '・裏面実装' : ''}</div>
-          {!ro && <div className="hstack wrap">
-            <button className="btn small" onClick={() => eng.relayoutComponent(e.id, { ...e.data.place, angle: e.data.place.angle + Math.PI / 2 })}>90° 回す</button>
-            <button className="btn small" onClick={() => eng.relayoutComponent(e.id, { ...e.data.place, scale: e.data.place.scale * 1.01 })}>少し大きく</button>
-            <button className="btn small" onClick={() => eng.relayoutComponent(e.id, { ...e.data.place, scale: e.data.place.scale / 1.01 })}>少し小さく</button>
-          </div>}
+          {!ro && <PartShape eng={eng} e={e} />}
         </>
       )}
       {'note' in e.data && <div className="field"><label>メモ</label><textarea key={e.id + 'n'} rows={2} defaultValue={(e.data as { note: string }).note} disabled={ro} onBlur={(ev) => put({ note: ev.target.value })} /></div>}
@@ -455,8 +451,8 @@ function Props({ eng, e }: { eng: Engine; e: AnyEnt }) {
 /* ================= 画面上の操作ボタン（タッチ・Pencil 用） ================= */
 function Overlay({ eng }: { eng: Engine }) {
   const cands = eng.linkCandidates();
-  const busy = eng.trace || eng.linkStart || eng.linkPick || eng.comp || eng.alignPend;
-  const prompt = eng.comp ? `押す場所：${eng.compPrompt()}` : eng.alignPend ? 'この写真の上で、同じ点を押してください' : cands.length ? 'この配線の先の、どれと結びますか？（画面の番号の印を押しても選べます）' : eng.linkStart ? 'もう一方の端のピン・ビアを押してください（配線を押すと、その先のピン・ビアから選べます）' : eng.trace ? 'ビア・ピン・配線に着くと自動で確定します' : TOOL_HINT[eng.tool] ?? '';
+  const busy = eng.trace || eng.linkStart || eng.linkPick || eng.comp?.clicks.length || eng.alignPend;
+  const prompt = eng.comp ? `部品を置く：${eng.compPrompt()}` : eng.alignPend ? 'この写真の上で、同じ点を押してください' : cands.length ? 'この配線の先の、どれと結びますか？（画面の番号の印を押しても選べます）' : eng.linkStart ? 'もう一方の端のピン・ビアを押してください（配線を押すと、その先のピン・ビアから選べます）' : eng.bendInNode ? 'ビア・ピンの丸の中の、曲げたい位置を押してください（確定せずに続けて描けます）' : eng.trace ? 'ビア・ピン・配線に着くと自動で確定します' : TOOL_HINT[eng.tool] ?? '';
   return (
     <>
       <div className="vp-top">
@@ -467,10 +463,12 @@ function Overlay({ eng }: { eng: Engine }) {
             <label title="これから引く結線に付ける根拠。引いたあとも、結線を選べば右の欄で変えられます">根拠 <select value={eng.linkConf} onChange={(ev) => eng.setLinkConf(ev.target.value as Confidence)}>{CONFIDENCES.map((c) => <option key={c} value={c}>{c || '（未設定）'}</option>)}</select></label>
           </div>
         )}
+        {eng.comp && !eng.readonly && <PartBar eng={eng} spec={eng.comp.spec} />}
         {eng.message && <div className="toast">{eng.message}</div>}
       </div>
       <div className="actionbar">
         {busy && <button className="btn" onClick={() => (eng.trace ? eng.finishTrace(null) : eng.cancel())}>{eng.trace ? '確定' : '完了'}</button>}
+        {eng.tool === 'trace' && !eng.readonly && <button className={'btn' + (eng.bendInNode ? ' on' : '')} onClick={() => eng.toggleBend()} title="次に押すビア・ピンの丸の中に、確定せずに曲がり角を置く（B）">丸の中で曲げる</button>}
         {(eng.trace || eng.comp?.clicks.length) && <button className="btn" onClick={() => eng.backstep()}>1 点戻す</button>}
         {busy && <button className="btn" onClick={() => eng.cancel()}>取消</button>}
         {!eng.readonly && <button className="btn" onClick={() => eng.store.undo()} disabled={!eng.store.canUndo()}>↶</button>}
@@ -519,35 +517,37 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
 
 const PKG: Array<[FullSpec['kind'], string]> = [['qfp', 'QFP（4 辺）'], ['sop', 'SOP / SOIC / TSSOP（2 辺・表面実装）'], ['dip', 'DIP（2 列・挿入）'], ['sip', 'SIP / 抵抗アレイ（1 列）'], ['header', 'ピンヘッダ・コネクタ（格子）'], ['two', '2 端子（抵抗・コンデンサなど）']];
 
-/**
- * タッチ端末（iPad）。開いたとたんにキーボードを出すと、画面の大きさが変わって描き直しが重なり、
- * ホーム画面に追加した Web App（Safari よりメモリが少ない）では落ちることがあるので、自動で入力欄に入らない。
- */
-const COARSE = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
-
-function ComponentDialog({ eng }: { eng: Engine }) {
-  const [ref, setRef] = useState('');
-  const [value, setValue] = useState('');
-  const [kind, setKind] = useState<FullSpec['kind']>('qfp');
-  const [pins, setPins] = useState(44);
-  const [cols, setCols] = useState(8);
-  const [rowNames, setRowNames] = useState('');
-  const spec: FullSpec = { kind, pins: kind === 'two' ? 2 : pins, cols: kind === 'header' ? cols : undefined, pitch: 1, span: 1, numbering: rowNames ? 'rows' : 'zigzag', rowNames: rowNames ? rowNames.split(/[,\s]+/).filter(Boolean) : undefined };
-  const err = !ref.trim() ? '部品番号を入れてください' : footprintError(spec);
+/** これから置く部品の形。名前などは置いたあとに入れるので、置くのに要るものだけを聞く。 */
+function PartBar({ eng, spec }: { eng: Engine; spec: FullSpec }) {
+  const num = (v: number | undefined, set: (n: number) => void) => <input type="number" min={1} value={v || ''} onChange={(ev) => set(+ev.target.value)} />;
   return (
-    <Modal title="部品を置く" onClose={() => eng.setTool('select')}>
-      <div className="field"><label>部品番号</label><input autoFocus={!COARSE} value={ref} onChange={(e) => setRef(e.target.value)} placeholder="例: IC1" /></div>
-      <div className="field"><label>型番</label><input value={value} onChange={(e) => setValue(e.target.value)} placeholder="例: μPD72002" /></div>
-      <div className="field"><label>形</label><select value={kind} onChange={(e) => setKind(e.target.value as FullSpec['kind'])}>{PKG.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></div>
-      {kind !== 'two' && <div className="field"><label>ピン数</label><input type="number" min={1} value={pins} onChange={(e) => setPins(+e.target.value)} /></div>}
-      {kind === 'header' && <>
-        <div className="field"><label>1 列のピン数</label><input type="number" min={1} value={cols} onChange={(e) => setCols(+e.target.value)} /></div>
-        <div className="field"><label>列の名前</label><input value={rowNames} onChange={(e) => setRowNames(e.target.value)} placeholder="例: A,B（空欄なら 1,2 が列をまたぐ番号）" /></div>
-      </>}
-      <div className="mut small">置き方：写真の上で ① 1 番ピン、② 1 列目の最後のピン、③（2 列以上なら）反対側の列のピン、の順に押します。ピンの間隔・向き・表裏（裏面実装なら左右反転）はこの 3 点から決まります。</div>
-      {err && <div className="error small">{err}</div>}
-      <div className="hstack"><button className="btn primary" disabled={!!err} onClick={() => eng.startComponent(ref.trim(), value.trim(), spec)}>写真の上で置く</button></div>
-    </Modal>
+    <div className="linkbar">
+      <label>形 <select value={spec.kind} onChange={(ev) => eng.setCompSpec({ kind: ev.target.value as FullSpec['kind'] })}>{PKG.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></label>
+      {spec.kind !== 'two' && <label>ピン数 {num(spec.pins, (pins) => eng.setCompSpec({ pins }))}</label>}
+      {spec.kind === 'header' && <label>1 列の本数 {num(spec.cols, (cols) => eng.setCompSpec({ cols }))}</label>}
+    </div>
+  );
+}
+
+/** 部品の端子の番号。 */
+function PinNumber({ eng, p }: { eng: Engine; p: Ent<'pad'> }) {
+  const comp = eng.store.get(p.data.comp!, 'component');
+  const pin = p.data.pin ?? '';
+  return (
+    <div className="field"><label>ピン番号</label>
+      <div className="nudge">
+        <span className="mut">{comp?.data.ref}-</span>
+        <input className="pin-no" key={p.id + pin} defaultValue={pin} disabled={eng.readonly || !comp} onKeyDown={(ev) => { if (ev.key === 'Enter') ev.currentTarget.blur(); }} onBlur={(ev) => {
+          const to = ev.target.value.trim();
+          if (!to || /\s/.test(to)) { ev.target.value = pin; return; }
+          if (to === pin) return;
+          const swap = eng.store.all('pad').some((q) => q.data.comp === p.data.comp && q.data.pin === to);
+          eng.relabelComponent(p.data.comp!, (s) => ({ ...s, spec: renamePin(s.spec, pin, to) }));
+          if (swap) eng.toast(`${to} 番だった端子と、番号を入れ替えました`);
+        }} />
+        {!eng.readonly && comp && comp.data.footprint.kind !== 'custom' && <button className="btn small" title="この端子を 1 番にして、ほかの番号も並びに沿って振り直す" onClick={() => eng.relabelComponent(p.data.comp!, (s) => { const spec = startAt(s.spec, pin); return spec && { ...s, spec }; })}>1 番にする</button>}
+      </div>
+    </div>
   );
 }
 
@@ -610,9 +610,10 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
       <div className="help small">
         <p><b>表示</b>：ホイール・ピンチで拡大縮小。空き場所のドラッグ、右ドラッグ、Space＋ドラッグ、指 1 本で画面移動。<kbd>F</kbd> で全体。</p>
         <p><b>写真</b>：<kbd>Tab</kbd>／<kbd>⇧Tab</kbd>（画面下の ◀▶）で 1 枚ずつ表示、<kbd>`</kbd> で全部。1 枚表示中に <kbd>Space</kbd>（画面下の「見比べ」）を押している間は直前の写真。表と裏の見比べに使います。1 枚表示にすると、描く層もその写真の面に切り替わります。</p>
-        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定（折れ点のドラッグでも）。選んだ配線・ビアは矢印キーで 1 ずつ動かせます（折れ点を押すとその点だけ。<kbd>⇧</kbd> で 5）。端がビア・ピンの丸の中にあるときは、先に線を押して配線を選ぶと、白い四角の端をつかめます。配線は写真で見える銅箔をなぞる線なので、どの層も実線（縁取りの色が層の色）。</p>
+        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定（折れ点のドラッグでも）。選んだ配線・ビアは矢印キーで 1 ずつ動かせます（折れ点を押すとその点だけ。<kbd>⇧</kbd> で 5）。端がビア・ピンの丸の中にあるときは、先に線を押して配線を選ぶと、白い四角の端をつかめます。ビア・ピンの丸の中で曲げて先へ続けるときは、画面下の「丸の中で曲げる」（<kbd>B</kbd>）を押してから、曲げたい位置を押します（1 回ごと）。配線は写真で見える銅箔をなぞる線なので、どの層も実線（縁取りの色が層の色）。</p>
         <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。つなぐと、その先につながっている線にも同じネットが付きます（別のネットに当たったら統合するか聞きます）。点線の直線で描きます（実測は点が細かい）。端は 2 つとも、ピンかビアです。配線を押すと、その先につながっているピン・ビアから選べます（1 つだけなら自動で決まります）。根拠は画面上のプルダウンで選んでおくと、次に変えるまで同じものが付きます。部品やビアを動かすと追従します。</p>
-        <p><b>部品 U</b>：IC・コネクタなどを置いて、全ピンを並べます。ネットリスト（CSV）を取り込むと、ピンにネットが付き、「既知のつながりを結線で引く」で一覧表の配線が全部画面に出ます。</p>
+        <p><b>ビア・ピンの移動</b>：つながっている配線は、向きを保ったまま追従します。動かす向きと同じ向きの線は伸び縮みし、それ以外の線は端点が一緒に動きます（その先に斜めの線などがあれば、端点はその線の上を滑ります）。別のビア・ピンに直接つながっている線は、相手を動かさず、手前に 45° の折れ点を足します。</p>
+        <p><b>部品 U</b>：画面の上で形とピン数を選び、写真の上で端の端子を 2〜3 点押すと、箱と全部の端子が並びます。部品番号・型番は、置いたあとに右の欄で入れます。ピン番号は、端子を選んで直すか、1 番の端子で「1 番にする」を押すとまとめて振り直せます（番号の回る向きは、描く層が表か裏かで決まります）。ネットリスト（CSV）を取り込むと、ピンにネットが付き、「既知のつながりを結線で引く」で一覧表の配線が全部画面に出ます。置いたあとに部品の内側を押して選ぶと、黄色い四角のドラッグで大きさ・向き・列の間隔を、右の欄でピン数や面を直せます。</p>
         <p><b>ビア A・ピン P</b>：置くだけ。ピンには「IC1-50 /CS0」のように名前を付けられます。ビア・ピンの印の色（表と裏の対応を示す用）は、選んだあと右の「色」で付けます。<b>ネット割当 N</b>：右でネットを選んでから押す。つながっている先の線にも同じネットが付きます。</p>
         <p><b>層ごとの表示</b>：画面下のボタン（<kbd>S</kbd>）で、表示する配線を 全層 → 1 層目 → 2 層目 → … と切り替えます（2 層なら 両面／表だけ／裏だけ。多層基板では内層も 1 つずつ）。1 層だけにすると、描く層もその層になります。左の層の一覧でも、層ごとに表示を切り替えられます。</p>
         <p><b>位置合わせ R</b>：左で写真を選び、① 位置の分かっている点 → ② この写真の上の同じ点、を押します。</p>
@@ -620,6 +621,50 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
         <p><b>保存</b>：自動。他の人の変更は数秒ごとに取り込みます（同じものを同時に直したときは後の変更が残ります）。</p>
       </div>
     </Modal>
+  );
+}
+
+/** 置いたあとの部品の形を直す。大まかには画面のつまみで、細かくはここのボタンで。 */
+function PartShape({ eng, e }: { eng: Engine; e: Ent<'component'> }) {
+  const fp = e.data.footprint as FullSpec;
+  const b = (label: string, make: (s: Shape) => Shape) => <button className="btn small" onClick={() => eng.reshapeComponent(e.id, make)}>{label}</button>;
+  const scale = (k: number) => (s: Shape) => ({ ...s, place: { ...s.place, scale: s.place.scale * k } });
+  const turn = (deg: number) => (s: Shape) => ({ ...s, place: { ...s.place, angle: s.place.angle + (deg * Math.PI) / 180 } });
+  const span = (k: number) => (s: Shape) => ({ ...s, spec: { ...s.spec, span: s.spec.span * k } });
+  const setPins = (input: HTMLInputElement, pins: number, cols?: number) => {
+    const err = footprintError({ ...fp, pins, cols }) ?? (cols !== undefined && !(Number.isInteger(cols) && cols > 0) ? '1 列のピン数が不正です' : null);
+    if (err) eng.toast(err);
+    else if (pins !== fp.pins || cols !== fp.cols) eng.reshapeComponent(e.id, (s) => withPins(s, pins, cols));
+    // やめた・受け付けなかったときは、入力欄を今の値に戻す
+    const now = eng.store.get(e.id, 'component')?.data.footprint;
+    if (now) input.value = String(input.name === 'cols' ? now.cols : now.pins);
+  };
+  const enter = (ev: React.KeyboardEvent<HTMLInputElement>) => { if (ev.key === 'Enter') ev.currentTarget.blur(); };
+  const number = (patch: Partial<FullSpec>) => eng.relabelComponent(e.id, (s) => ({ ...s, spec: { ...s.spec, ...patch, names: undefined } }));
+  const rows = fp.kind === 'header' ? Math.round(fp.pins / (fp.cols || fp.pins)) : 1;
+  return (
+    <>
+      <div className="mut small">画面の黄色い四角をドラッグすると、大きさ・向き{spanPin(fp) && '・列の間隔'}を直せます（出ないときは拡大してください）。付いている配線も動きます。</div>
+      <div className="field"><label>大きさ</label><div className="nudge">{b('−1%', scale(1 / 1.01))}{b('＋1%', scale(1.01))}{b('−10%', scale(1 / 1.1))}{b('＋10%', scale(1.1))}</div></div>
+      {spanPin(fp) && <div className="field"><label>列の間隔</label><div className="nudge">{b('−1%', span(1 / 1.01))}{b('＋1%', span(1.01))}</div></div>}
+      <div className="field"><label>向き</label><div className="nudge">{b('−1°', turn(-1))}{b('＋1°', turn(1))}{b('90° 回す', turn(90))}</div></div>
+      {fp.kind !== 'custom' && <div className="field"><label>面</label><button className="btn small" title="端子の位置はそのままで、番号の回る向きが逆になります" onClick={() => eng.relabelComponent(e.id, flipSide)}>{e.data.place.mirror ? '表面実装にする' : '裏面実装にする'}</button></div>}
+      <div className="mut small">番号は、端子を選ぶと直せます（「1 番にする」でまとめて振り直し）。</div>
+      {fp.kind === 'header' ? <>
+        <div className="field"><label>1 列の本数</label><input name="cols" key={`${e.id}c${fp.cols}`} type="number" min={1} defaultValue={fp.cols || fp.pins} onKeyDown={enter} onBlur={(ev) => setPins(ev.target, +ev.target.value * rows, +ev.target.value)} /></div>
+        {rows > 1 && <>
+          <div className="field"><label>番号の順</label><select value={fp.numbering ?? 'zigzag'} onChange={(ev) => number({ numbering: ev.target.value as FullSpec['numbering'], rowNames: undefined })}><option value="zigzag">列をまたぐ（1,2 が向かい合う）</option><option value="rows">列ごとに続ける</option></select></div>
+          <div className="field"><label>列の名前</label><input key={`${e.id}r${fp.rowNames}`} defaultValue={fp.rowNames?.join(',') ?? ''} placeholder="例: A,B（A1, B1 … と付く）" onKeyDown={enter} onBlur={(ev) => {
+            const names = ev.target.value.split(/[,\s]+/).filter(Boolean);
+            if (names.join() === (fp.rowNames ?? []).join()) return;
+            if (names.length && (names.length !== rows || new Set(names).size !== rows)) { eng.toast(`列の名前は、違うものを ${rows} 個入れてください`); ev.target.value = fp.rowNames?.join(',') ?? ''; return; }
+            number({ rowNames: names.length ? names : undefined, numbering: names.length ? 'rows' : 'zigzag' });
+          }} /></div>
+        </>}
+      </> : fp.kind !== 'two' && fp.kind !== 'custom' && (
+        <div className="field"><label>ピン数</label><input name="pins" key={`${e.id}n${fp.pins}`} type="number" min={1} defaultValue={fp.pins} onKeyDown={enter} onBlur={(ev) => setPins(ev.target, +ev.target.value, fp.cols)} /></div>
+      )}
+    </>
   );
 }
 

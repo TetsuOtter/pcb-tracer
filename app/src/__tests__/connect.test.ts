@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { LocalSource } from '../data/local';
 import { BoardStore, type AnyEnt } from '../data/board-store';
 import { connectedIds, spreadNet, traceEndNodes } from '../editor/connect';
+import { islands } from '../editor/connectivity';
 import { netOf } from '../editor/model';
 
 const LAYERS = [{ id: 'L1', name: '表', side: 'top' as const, color: '#f00' }, { id: 'L2', name: '裏', side: 'bottom' as const, color: '#00f' }];
@@ -40,6 +41,19 @@ describe('つないだ先へネットを広げる', () => {
     const st = await storeWith([...board(), link('k1', 't1', 1, [50, 0], 't2', 0, [80, 0])]);
     const c = connectedIds(st, ['pA']);
     expect([...c].sort()).toEqual(['k1', 'pA', 't1', 't2', 't3', 't4', 'v1']);
+  });
+
+  it('描かれた丸の中に曲がり角があれば、中心から外れていてもつながる', async () => {
+    const big = via('vB', 100, 100), std = via('vS', 300, 100);
+    if (big.kind === 'via') big.data.r = 60;
+    if (std.kind === 'via') std.data.r = null; // 標準の大きさ（8）で描く
+    const st = await storeWith([big, std, tr('tB', 'L1', [[0, 100], [155, 100], [155, 300]]), tr('tS', 'L1', [[307, 0], [307, 100], [400, 100]]), tr('tO', 'L1', [[309, 100], [309, 300]])]);
+    for (const from of ['tB', 'vB']) expect([...connectedIds(st, [from])].sort()).toEqual(['tB', 'vB']);
+    for (const from of ['tS', 'vS']) expect([...connectedIds(st, [from])].sort()).toEqual(['tS', 'vS']);
+    const isl = islands([...st.values(), pad('pB', 155, 300, null), pad('pS', 400, 100, null)]);
+    expect(isl.get('pB')).toBe(isl.get('vB'));
+    expect(isl.get('pS')).toBe(isl.get('vS'));
+    expect(isl.get('pS')).not.toBe(isl.get('vB'));
   });
 
   it('配線の先のピン・ビアを近い順に挙げ、ビアや結線の先は挙げない', async () => {

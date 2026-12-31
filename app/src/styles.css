@@ -138,3 +138,4 @@ code.token.big { font-size: 20px; letter-spacing: 2px; }
 .line-solid, .line-dotted { position: relative; }
 .line-solid::after, .line-dotted::after { content: ''; position: absolute; left: 0; right: 0; bottom: -3px; border-bottom: 3px solid currentColor; }
 .line-dotted::after { border-bottom-style: dotted; }
+.linkbar input[type=number] { width: 72px; } .linkbar select { max-width: 60vw; } .nudge .pin-no { width: 72px; flex: none; }

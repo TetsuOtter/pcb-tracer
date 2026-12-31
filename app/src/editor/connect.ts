@@ -1,6 +1,6 @@
 import type { Pt } from '@pcb-tracer/shared';
 import type { AnyEnt, BoardStore, Writer } from '../data/board-store';
-import { endPos, isNode, mergeNets, netOf, pruneEmptyNets, withNet, type NodeEnt } from './model';
+import { endPos, isNode, mergeNets, netOf, nodeRadius, pruneEmptyNets, withNet, type NodeEnt } from './model';
 
 /*
  * 電気的につながっているもの（配線・結線・ビア・ピン）を、形から辿る。
@@ -8,7 +8,7 @@ import { endPos, isNode, mergeNets, netOf, pruneEmptyNets, withNet, type NodeEnt
  * つないだときに、つながった全体へネットを広げるのに使う。
  *
  * つながりの決め方（画面の当たり判定・自動トレースと同じ目安）:
- * - 配線の頂点が、ビア・ピンの中（半径 r、最低 6）にある。表面実装のピンは同じ層の配線だけ
+ * - 配線の頂点が、ビア・ピンの中（画面に描く丸の半径、最低 6）にある。表面実装のピンは同じ層の配線だけ
  * - 同じ層の配線どうしで、頂点が相手の頂点・線分から 1.5 以内
  * - 結線は両端の ref（無ければ端の点がビア・ピンの中）
  */
@@ -36,10 +36,12 @@ export function connectedIds(store: Pick<BoardStore, 'values' | 'get'>, start: s
     const l = grid.get(k);
     if (l) { if (!l.includes(it)) l.push(it); } else grid.set(k, [it]);
   };
-  const near = (p: Pt) => {
+  const nodeR = (n: AnyEnt) => (isNode(n) ? Math.max(NODE_MIN_R, nodeRadius(store, n)) : 0);
+  const near = (p: Pt, reach = CELL) => {
+    const m = Math.ceil(reach / CELL);
     const cx = Math.floor(p[0] / CELL), cy = Math.floor(p[1] / CELL);
     const out = new Set<Item>();
-    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (const it of grid.get(`${cx + dx},${cy + dy}`) ?? []) out.add(it);
+    for (let dx = -m; dx <= m; dx++) for (let dy = -m; dy <= m; dy++) for (const it of grid.get(`${cx + dx},${cy + dy}`) ?? []) out.add(it);
     return out;
   };
   const items = new Map<string, Item>();
@@ -48,7 +50,9 @@ export function connectedIds(store: Pick<BoardStore, 'values' | 'get'>, start: s
     if (isNode(e)) {
       const it = { e, layer: e.kind === 'pad' ? e.data.layer : null };
       items.set(e.id, it);
-      add(e.data.x, e.data.y, it);
+      // 大きな丸は、かかる升すべてに入れる（縁の近くの頂点からも見つかるように）
+      const m = Math.floor(nodeR(e) / CELL);
+      for (let dx = -m; dx <= m; dx++) for (let dy = -m; dy <= m; dy++) add(e.data.x + dx * CELL, e.data.y + dy * CELL, it);
     } else if (e.kind === 'trace') {
       const it = { e, layer: e.data.layer };
       items.set(e.id, it);
@@ -62,7 +66,6 @@ export function connectedIds(store: Pick<BoardStore, 'values' | 'get'>, start: s
       }
     } else if (e.kind === 'link') links.push(e);
   }
-  const nodeR = (n: AnyEnt) => (isNode(n) ? Math.max(NODE_MIN_R, n.data.r ?? NODE_MIN_R) : 0);
   const nodeAt = (p: Pt, layer: string | null): AnyEnt[] =>
     [...near(p)].filter((it) => isNode(it.e) && (layer === null || it.layer === null || it.layer === layer) && Math.hypot(p[0] - (it.e.data as { x: number }).x, p[1] - (it.e.data as { y: number }).y) <= nodeR(it.e)).map((it) => it.e);
 
@@ -103,7 +106,7 @@ export function connectedIds(store: Pick<BoardStore, 'values' | 'get'>, start: s
         }
       }
     } else if (isNode(e)) {
-      for (const it of near([e.data.x, e.data.y])) {
+      for (const it of near([e.data.x, e.data.y], nodeR(e))) {
         if (it.e.kind !== 'trace') continue;
         const layer = e.kind === 'pad' ? e.data.layer : null;
         if (layer !== null && it.layer !== layer) continue;

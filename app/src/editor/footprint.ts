@@ -14,6 +14,8 @@ export interface FootprintExtra {
   /** header のピン名の付け方。zigzag: 1,2 が列をまたぐ（2 列ヘッダの一般形）。rows: A1..An, B1..Bn。 */
   numbering?: 'zigzag' | 'rows';
   rowNames?: string[];
+  /** 人が直したピン番号（規則で付く順に全部）。無ければ規則どおり。 */
+  names?: string[];
 }
 
 export type FullSpec = FootprintSpec & FootprintExtra;
@@ -73,6 +75,13 @@ export function footprintError(spec: FullSpec): string | null {
 }
 
 export function localPins(spec: FullSpec): LocalPin[] {
+  const pins = numberedPins(spec);
+  const names = spec.names;
+  return names?.length === pins.length ? pins.map((p, i) => ({ ...p, pin: names[i] })) : pins;
+}
+
+/** 規則どおりの番号を付けたピン。 */
+function numberedPins(spec: FullSpec): LocalPin[] {
   const n = spec.pins, S = spec.span;
   const out: LocalPin[] = [];
   switch (spec.kind) {
@@ -132,6 +141,14 @@ export function worldToLocal(place: ComponentPlacement, p: Pt): { u: number; v: 
   return { u: dx * eu[0] + dy * eu[1], v: dx * ev[0] + dy * ev[1] };
 }
 
+/** spanPin がこの位置（部品の座標）にあるときの列の間隔。 */
+export function spanFrom(spec: FullSpec, { u, v }: { u: number; v: number }): number {
+  // QFP の 2 列目の 1 本目は u = 中心 + S/2 にある。
+  if (spec.kind === 'qfp') return 2 * (u - (pinsPerFirstRow(spec) - 1) / 2);
+  if (spec.kind === 'header') return v / Math.max(1, spec.pins / (spec.cols || spec.pins) - 1);
+  return v;
+}
+
 /**
  * クリックした点から配置を求める。p1 = 1 番、pEnd = 1 列目の最後、pSpan = spanPin（あれば）。
  * pSpan が v の負側にあれば裏面実装（鏡映）とみなす。
@@ -143,15 +160,11 @@ export function placeFromClicks(spec: FullSpec, p1: Pt, pEnd: Pt, pSpan: Pt | nu
   const place: ComponentPlacement = { origin: p1, angle: Math.atan2(dy, dx), scale: k > 1 ? L / (k - 1) : L || 1, mirror: false };
   const out = { ...spec };
   if (pSpan) {
-    let { u, v } = worldToLocal(place, pSpan);
-    if (v < 0) { place.mirror = true; v = -v; }
-    if (spec.kind === 'qfp') {
-      // 2 列目の 1 本目は u = 中心 + S/2 にある。
-      out.span = Math.max(1, 2 * (u - (k - 1) / 2));
-    } else if (spec.kind === 'header') {
-      const rows = spec.pins / (spec.cols || spec.pins);
-      out.span = v / Math.max(1, rows - 1);
-    } else out.span = v;
+    const { u, v: v0 } = worldToLocal(place, pSpan);
+    const v = Math.abs(v0);
+    if (v0 < 0) place.mirror = true;
+    out.span = spanFrom(spec, { u, v });
+    if (spec.kind === 'qfp') out.span = Math.max(1, out.span);
   }
   out.pitch = 1;
   return { place, spec: out };

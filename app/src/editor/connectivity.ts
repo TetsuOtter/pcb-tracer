@@ -1,7 +1,7 @@
 import type { Pt } from '@pcb-tracer/shared';
 import type { AnyEnt } from '../data/board-store';
 import { dist } from './geom';
-import { endPos } from './model';
+import { endPos, isNode, nodeRadius as shownRadius, type NodeEnt } from './model';
 
 class UnionFind {
   private p = new Map<string, string>();
@@ -28,12 +28,18 @@ export function islands(ents: Iterable<AnyEnt>, nodeRadius = 6): Map<string, str
   const uf = new UnionFind();
   const list = [...ents];
   const byId = new Map(list.map((e) => [e.id, e]));
-  const nodes = list.filter((e) => e.kind === 'pad' || e.kind === 'via') as Array<AnyEnt & { data: { x: number; y: number; r: number | null } }>;
+  const get = (id: string) => byId.get(id);
+  const nodes = list.filter(isNode);
+  const rad = (n: NodeEnt) => Math.max(nodeRadius, shownRadius({ get }, n));
   const cell = 32;
   const grid = new Map<string, typeof nodes>();
   for (const n of nodes) {
-    const k = `${Math.floor(n.data.x / cell)},${Math.floor(n.data.y / cell)}`;
-    (grid.get(k) ?? grid.set(k, []).get(k)!).push(n);
+    const m = Math.floor(rad(n) / cell), cx = Math.floor(n.data.x / cell), cy = Math.floor(n.data.y / cell);
+    for (let dx = -m; dx <= m; dx++)
+      for (let dy = -m; dy <= m; dy++) {
+        const k = `${cx + dx},${cy + dy}`;
+        (grid.get(k) ?? grid.set(k, []).get(k)!).push(n);
+      }
   }
   const near = (p: Pt) => {
     const out: string[] = [];
@@ -41,7 +47,7 @@ export function islands(ents: Iterable<AnyEnt>, nodeRadius = 6): Map<string, str
     for (let dx = -1; dx <= 1; dx++)
       for (let dy = -1; dy <= 1; dy++)
         for (const n of grid.get(`${cx + dx},${cy + dy}`) ?? [])
-          if (dist(p, [n.data.x, n.data.y]) <= Math.max(nodeRadius, n.data.r ?? 0)) out.push(n.id);
+          if (dist(p, [n.data.x, n.data.y]) <= rad(n)) out.push(n.id);
     return out;
   };
   // 配線の頂点どうしが重なっていればつながっているとみなす（分岐を頂点で作るため）。
@@ -55,7 +61,6 @@ export function islands(ents: Iterable<AnyEnt>, nodeRadius = 6): Map<string, str
       }
       uf.union(first, e.id);
     } else if (e.kind === 'link') {
-      const get = (id: string) => byId.get(id);
       const ends = [e.data.a, e.data.b].map((end) => {
         if (end.ref && byId.get(end.ref)?.kind !== 'trace') return end.ref;
         const p = endPos({ get }, end);
