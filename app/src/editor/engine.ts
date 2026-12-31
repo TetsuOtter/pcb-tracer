@@ -295,16 +295,20 @@ export class Engine {
     const traces = all.filter((e): e is Ent<'trace'> => e.kind === 'trace')
       .filter((t) => !this.hiddenLayers.has(t.data.layer))
       .sort((a, b) => order[this.layerOf(a.data.layer)?.side ?? 'top'] - order[this.layerOf(b.data.layer)?.side ?? 'top']);
+    // 配線は見えている銅箔をなぞったものなので、層に関わらず実線。層は細い縁取り（層の色）で見分ける。
     for (const t of traces) {
-      const side = this.layerOf(t.data.layer)?.side ?? 'top';
       const on = this.isHl(t, hl);
+      const w = (on ? 4 : 2.6) * k * this.lineScale * (t.data.weight ?? 1);
+      const path = () => { c.beginPath(); t.data.pts.forEach((p, i) => (i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1]))); };
       c.globalAlpha = alphaFor(t, t.data.layer);
+      c.setLineDash([]);
+      c.lineJoin = 'round'; c.lineCap = 'round';
+      c.strokeStyle = this.layerOf(t.data.layer)?.color ?? '#888';
+      c.lineWidth = w + 2.4 * k;
+      path(); c.stroke();
       c.strokeStyle = this.netColor(t.data.net);
-      c.lineWidth = (on ? 4 : 2.6) * k * this.lineScale * (t.data.weight ?? 1);
-      c.setLineDash(side === 'bottom' ? [10 * k, 6 * k] : side === 'inner' ? [2 * k, 5 * k] : []);
-      c.beginPath();
-      t.data.pts.forEach((p, i) => (i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])));
-      c.stroke();
+      c.lineWidth = w;
+      path(); c.stroke();
       if (this.sel === t.id) {
         c.setLineDash([]);
         c.globalAlpha = 1;
@@ -312,16 +316,21 @@ export class Engine {
       }
     }
     c.setLineDash([]);
+    c.lineJoin = 'miter'; c.lineCap = 'butt';
     // 結線（見えない区間）
     for (const e of all) if (e.kind === 'link') {
       const a = endPos(this.store, e.data.a), b = endPos(this.store, e.data.b);
       const on = this.isHl(e, hl);
       c.globalAlpha = alphaFor(e, null);
       c.strokeStyle = this.netColor(e.data.net);
-      c.lineWidth = (on ? 2.6 : 1.6) * k * this.lineScale * (e.data.weight ?? 1);
-      c.setLineDash(e.data.conf === '実測' ? [1.5 * k, 4 * k] : [7 * k, 4 * k, 1.5 * k, 4 * k]);
+      // 結線は写真で見えない区間なので、点線の直線。導通を測ったもの（実測）は点を詰める。
+      const lw = (on ? 2.6 : 1.6) * k * this.lineScale * (e.data.weight ?? 1);
+      c.lineWidth = lw;
+      c.lineCap = 'round';
+      c.setLineDash(e.data.conf === '実測' ? [0.01, lw * 2.2] : [0.01, lw * 3.5]);
       c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
       c.setLineDash([]);
+      c.lineCap = 'butt';
       if (this.sel === e.id) { c.strokeStyle = '#fff'; c.lineWidth = 1 * k; c.strokeRect(Math.min(a[0], b[0]) - 3 * k, Math.min(a[1], b[1]) - 3 * k, Math.abs(a[0] - b[0]) + 6 * k, Math.abs(a[1] - b[1]) + 6 * k); }
     }
     // ビア・ピン

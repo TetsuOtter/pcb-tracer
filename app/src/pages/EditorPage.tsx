@@ -232,7 +232,7 @@ function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: 
           <input type="checkbox" checked={!eng.hiddenLayers.has(l.id)} onClick={(e) => e.stopPropagation()} onChange={(e) => { if (e.target.checked) eng.hiddenLayers.delete(l.id); else eng.hiddenLayers.add(l.id); eng.request(); eng.emitUi(); }} />
           <span className="sw" style={{ background: l.color }} />
           <span className="grow">{l.name}</span>
-          <span className="mut small">{l.side === 'top' ? '実線' : l.side === 'bottom' ? '破線' : '点線'}</span>
+          <span className="mut small">{l.side === 'top' ? '表' : l.side === 'bottom' ? '裏' : '内層'}</span>
         </div>
       ))}
       <label className="small"><input type="checkbox" checked={eng.dimOtherLayers} onChange={(e) => { eng.dimOtherLayers = e.target.checked; eng.request(); eng.emitUi(); }} /> 描く層以外を薄く</label>
@@ -529,8 +529,8 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
       <div className="help small">
         <p><b>表示</b>：ホイール・ピンチで拡大縮小。空き場所のドラッグ、右ドラッグ、Space＋ドラッグ、指 1 本で画面移動。<kbd>F</kbd> で全体。</p>
         <p><b>写真</b>：<kbd>Tab</kbd>／<kbd>⇧Tab</kbd>（画面下の ◀▶）で 1 枚ずつ表示、<kbd>`</kbd> で全部。1 枚表示中に <kbd>Space</kbd>（画面下の「見比べ」）を押している間は直前の写真。表と裏の見比べに使います。1 枚表示にすると、描く層もその写真の面に切り替わります。</p>
-        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定。表は実線、裏は破線、内層は点線。</p>
-        <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。端は 2 つとも、ビア・ピン・配線の頂点に付けます。部品やビアを動かすと追従します。</p>
+        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定。配線は写真で見える銅箔をなぞる線なので、どの層も実線（縁取りの色が層の色）。</p>
+        <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。点線の直線で描きます（実測は点が細かい）。端は 2 つとも、ビア・ピン・配線の頂点に付けます。部品やビアを動かすと追従します。</p>
         <p><b>部品 U</b>：IC・コネクタなどを置いて、全ピンを並べます。ネットリスト（CSV）を取り込むと、ピンにネットが付き、「既知のつながりを結線で引く」で一覧表の配線が全部画面に出ます。</p>
         <p><b>ビア A・ピン P</b>：置くだけ。ピンには「IC1-50 /CS0」のように名前を付けられます。<b>色 C</b>：ビア・ピンに印の色（表と裏の対応を示す用）。数字キーで色を選択。<b>ネット割当 N</b>：右でネットを選んでから押す。</p>
         <p><b>位置合わせ R</b>：左で写真を選び、① 位置の分かっている点 → ② この写真の上の同じ点、を押します。</p>
