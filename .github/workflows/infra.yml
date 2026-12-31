@@ -34,6 +34,8 @@ jobs:
       AWS_ACCESS_KEY_ID: ${{ secrets.TFSTATE_R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.TFSTATE_R2_SECRET_ACCESS_KEY }}
       TF_IN_AUTOMATION: '1'
+      # PR の先頭のコミット（GITHUB_SHA はマージ用に GitHub が作ったコミット）
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     defaults:
       run:
         working-directory: infra
@@ -73,7 +75,7 @@ jobs:
           {
             echo '<!-- pcb-tracer-infra-plan -->'
             echo "### terraform plan: $head"
-            echo "コミット ${GITHUB_SHA:0:7}（[実行のログ]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)）"
+            echo "コミット ${HEAD_SHA:0:7}（[実行のログ]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)）"
             echo
             echo '```'
             if [ "$code" = 1 ]; then tail -c 60000 plan.log; else terraform show -no-color tfplan | tail -c 60000; fi
