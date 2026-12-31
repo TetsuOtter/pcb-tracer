@@ -1,4 +1,4 @@
-# 写真以外のデータ（プロジェクト・基板・配線など。D1）。名前は wrangler.jsonc の d1_databases と一致させる
+# 写真以外のデータ（プロジェクト・基板・配線など）。名前は wrangler.jsonc の d1_databases と一致させる
 # （ID はデプロイのときに deploy.yml が名前から引いて wrangler.jsonc に入れる）。
 resource "cloudflare_d1_database" "main" {
   account_id            = var.account_id
