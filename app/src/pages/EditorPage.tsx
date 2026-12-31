@@ -17,7 +17,7 @@ import { footprintError, type FullSpec } from '../editor/footprint';
 
 const TOOLS: Array<[Tool, string, string]> = [
   ['select', '選択', 'V'], ['trace', '配線', 'T'], ['via', 'ビア', 'A'], ['pad', 'ピン', 'P'], ['link', '結線', 'K'],
-  ['component', '部品', 'U'], ['paint', '色', 'C'], ['assign', 'ネット割当', 'N'], ['align', '位置合わせ', 'R'], ['note', 'メモ', 'M'],
+  ['component', '部品', 'U'], ['assign', 'ネット割当', 'N'], ['align', '位置合わせ', 'R'], ['note', 'メモ', 'M'],
 ];
 
 export function EditorPage({ src, user, pid, bid }: { src: DataSource; user: UserInfo; pid: string; bid: string }) {
@@ -58,16 +58,19 @@ export function EditorPage({ src, user, pid, bid }: { src: DataSource; user: Use
   }, [pid, bid]);
 
   const board = project?.boards.find((b) => b.id === bid);
+  // iPad・狭い画面では、左右の欄は出さず、上のボタンで開く引き出しにする（CSS の .compact）。
+  const [drawer, setDrawer] = useState<'' | 'left' | 'right'>('');
+  const toggle = (d: 'left' | 'right') => setDrawer((cur) => (cur === d ? '' : d));
   return (
     <div className="editor">
-      {eng && board && project ? <TopBar eng={eng} project={project} board={board} src={src} pid={pid} onBoard={(b) => { eng.board = b; setProject({ ...project, boards: project.boards.map((x) => (x.id === b.id ? b : x)) }); }} /> : <div className="ed-top"><a className="btn small" href={`#/p/${pid}`}>← 戻る</a>{err && <span className="error">{err}</span>}</div>}
-      <div className="ed-body">
-        {eng && <LeftPanel eng={eng} src={src} pid={pid} bid={bid} />}
+      {eng && board && project ? <TopBar eng={eng} project={project} board={board} src={src} pid={pid} drawer={drawer} onDrawer={toggle} onBoard={(b) => { eng.board = b; setProject({ ...project, boards: project.boards.map((x) => (x.id === b.id ? b : x)) }); }} /> : <div className="ed-top"><a className="btn small" href={`#/p/${pid}`}>← 戻る</a>{err && <span className="error">{err}</span>}</div>}
+      <div className={'ed-body' + (drawer ? ` open-${drawer}` : '')}>
+        {eng && <LeftPanel eng={eng} src={src} pid={pid} bid={bid} onClose={() => setDrawer('')} />}
         <div className="ed-vp-wrap">
           <div ref={host} className="vp-host" />
           {eng && <Overlay eng={eng} />}
         </div>
-        {eng && <RightPanel eng={eng} />}
+        {eng && <RightPanel eng={eng} onClose={() => setDrawer('')} />}
       </div>
       {eng && <StatusBar eng={eng} />}
     </div>
@@ -75,12 +78,13 @@ export function EditorPage({ src, user, pid, bid }: { src: DataSource; user: Use
 }
 
 /* ================= 上のバー ================= */
-function TopBar({ eng, project, board, src, pid, onBoard }: { eng: Engine; project: ProjectDetail; board: BoardMeta; src: DataSource; pid: string; onBoard: (b: BoardMeta) => void }) {
+function TopBar({ eng, project, board, src, pid, onBoard, drawer, onDrawer }: { eng: Engine; project: ProjectDetail; board: BoardMeta; src: DataSource; pid: string; onBoard: (b: BoardMeta) => void; drawer: '' | 'left' | 'right'; onDrawer: (d: 'left' | 'right') => void }) {
   const [dlg, setDlg] = useState<'' | 'netlist' | 'layers' | 'help'>('');
   const ro = eng.readonly;
   return (
     <div className="ed-top">
       <a className="btn small" href={`#/p/${pid}`} title="プロジェクトへ">←</a>
+      <button className={'btn small drawer-toggle' + (drawer === 'left' ? ' on' : '')} onClick={() => onDrawer('left')} title="写真・層">写真・層</button>
       <select className="board-sel" value={board.id} onChange={(e) => { location.hash = `/p/${pid}/b/${e.target.value}`; }}>
         {project.boards.map((b) => <option key={b.id} value={b.id}>{project.name} / {b.name}</option>)}
       </select>
@@ -93,12 +97,12 @@ function TopBar({ eng, project, board, src, pid, onBoard }: { eng: Engine; proje
       <select className="layer-sel" value={eng.activeLayer} title="描く層 (L)" onChange={(e) => { eng.activeLayer = e.target.value; eng.request(); eng.emitUi(); }}>
         {board.layers.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
       </select>
-      <div className="pal">
-        {TAG_COLORS.map((c, i) => <span key={c} className={'sw' + (c === eng.paintColor ? ' on' : '')} style={{ background: c }} title={`色 ${(i + 1) % 10}`} onClick={() => { eng.paintColor = c; if (eng.tool !== 'paint') eng.setTool('paint'); eng.emitUi(); }} />)}
-      </div>
       {!ro && <><button className="btn small" disabled={!eng.store.canUndo()} onClick={() => eng.store.undo()} title="元に戻す (⌘Z)">↶</button>
         <button className="btn small" disabled={!eng.store.canRedo()} onClick={() => eng.store.redo()} title="やり直し (⇧⌘Z)">↷</button></>}
       <span className="grow" />
+      <button className={'btn small drawer-toggle' + (drawer === 'right' ? ' on' : '')} onClick={() => onDrawer('right')} title="選択中のもの・メモ・ネット">
+        {eng.sel || eng.selNet ? '● ' : ''}詳細・ネット
+      </button>
       <button className="btn small" onClick={() => setDlg('netlist')}>ネットリスト</button>
       {!ro && <button className="btn small" onClick={() => setDlg('layers')}>層の構成</button>}
       <button className="btn small" onClick={() => setDlg('help')}>？</button>
@@ -111,7 +115,7 @@ function TopBar({ eng, project, board, src, pid, onBoard }: { eng: Engine; proje
 }
 
 /* ================= 左：写真・層 ================= */
-function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: string; bid: string }) {
+function LeftPanel({ eng, src, pid, bid, onClose }: { eng: Engine; src: DataSource; pid: string; bid: string; onClose: () => void }) {
   const [busy, setBusy] = useState<Progress | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [pendingFiles, setPendingFiles] = useState<File[] | null>(null);
@@ -176,6 +180,7 @@ function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: 
 
   return (
     <div className="ed-left panel">
+      <button className="btn small drawer-close" onClick={onClose}>✕ 閉じる</button>
       <h4>写真 <span className="mut">（上ほど手前）</span></h4>
       {photos.map((ph, i) => (
         <div key={ph.id} className={'row' + (ph.id === eng.activePhoto ? ' sel' : '')} onClick={() => { eng.activePhoto = ph.id; eng.emitUi(); eng.request(); }}>
@@ -230,7 +235,7 @@ function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: 
       <h4>層</h4>
       {eng.board.layers.map((l) => (
         <div key={l.id} className={'row' + (eng.activeLayer === l.id ? ' sel' : '')} onClick={() => { eng.activeLayer = l.id; eng.request(); eng.emitUi(); }}>
-          <input type="checkbox" checked={!eng.hiddenLayers.has(l.id)} onClick={(e) => e.stopPropagation()} onChange={(e) => { if (e.target.checked) eng.hiddenLayers.delete(l.id); else eng.hiddenLayers.add(l.id); eng.request(); eng.emitUi(); }} />
+          <input type="checkbox" checked={!eng.hiddenLayers.has(l.id)} onClick={(e) => e.stopPropagation()} onChange={(e) => { eng.viewLayer = null; if (e.target.checked) eng.hiddenLayers.delete(l.id); else eng.hiddenLayers.add(l.id); eng.request(); eng.emitUi(); }} />
           <span className="sw" style={{ background: l.color }} />
           <span className="grow">{l.name}</span>
           <span className="mut small">{l.side === 'top' ? '表' : l.side === 'bottom' ? '裏' : '内層'}</span>
@@ -244,7 +249,7 @@ function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: 
 const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 
 /* ================= 右：選択中・ネット ================= */
-function RightPanel({ eng }: { eng: Engine }) {
+function RightPanel({ eng, onClose }: { eng: Engine; onClose: () => void }) {
   const [filter, setFilter] = useState('');
   const st = eng.store, ro = eng.readonly;
   const sel = eng.sel ? st.get(eng.sel) : undefined;
@@ -267,6 +272,7 @@ function RightPanel({ eng }: { eng: Engine }) {
 
   return (
     <div className="ed-right panel">
+      <button className="btn small drawer-close" onClick={onClose}>✕ 閉じる</button>
       <h4>選択中</h4>
       {sel ? <Props eng={eng} e={sel} /> : eng.selNet && st.get(eng.selNet, 'net') ? <NetProps eng={eng} n={st.get(eng.selNet, 'net')!} labels={memberInfo.get(eng.selNet)?.labels ?? []} /> : <div className="mut small">なし（部品・配線を押すと、つながっているもの全体が光ります）</div>}
       <NotesSection eng={eng} />
@@ -450,6 +456,7 @@ function Overlay({ eng }: { eng: Engine }) {
         {(eng.trace || eng.comp?.clicks.length) && <button className="btn" onClick={() => eng.backstep()}>1 点戻す</button>}
         {busy && <button className="btn" onClick={() => eng.cancel()}>取消</button>}
         {!eng.readonly && <button className="btn" onClick={() => eng.store.undo()} disabled={!eng.store.canUndo()}>↶</button>}
+        <button className="btn" onClick={() => eng.cycleViewLayer()} title="表示する配線の層を切り替え（S）：全層 → 1 層ずつ">{eng.viewLayerLabel()}</button>
         <button className="btn" onClick={() => eng.cycleLayer()} title="描く層を切り替え">{eng.layerOf(eng.activeLayer)?.name ?? '層'}</button>
         <button className="btn" onClick={() => eng.cycleSolo(-1)}>◀写真</button>
         <button className="btn" onClick={() => eng.cycleSolo(1)}>写真▶</button>
@@ -580,9 +587,10 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
         <p><b>表示</b>：ホイール・ピンチで拡大縮小。空き場所のドラッグ、右ドラッグ、Space＋ドラッグ、指 1 本で画面移動。<kbd>F</kbd> で全体。</p>
         <p><b>写真</b>：<kbd>Tab</kbd>／<kbd>⇧Tab</kbd>（画面下の ◀▶）で 1 枚ずつ表示、<kbd>`</kbd> で全部。1 枚表示中に <kbd>Space</kbd>（画面下の「見比べ」）を押している間は直前の写真。表と裏の見比べに使います。1 枚表示にすると、描く層もその写真の面に切り替わります。</p>
         <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定（折れ点のドラッグでも）。選んだ配線・ビアは矢印キーで 1 ずつ動かせます（折れ点を押すとその点だけ。<kbd>⇧</kbd> で 5）。配線は写真で見える銅箔をなぞる線なので、どの層も実線（縁取りの色が層の色）。</p>
-        <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。点線の直線で描きます（実測は点が細かい）。端は 2 つとも、ビア・ピン・配線の頂点に付けます。部品やビアを動かすと追従します。</p>
+        <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。つなぐと、その先につながっている線にも同じネットが付きます（別のネットに当たったら統合するか聞きます）。点線の直線で描きます（実測は点が細かい）。端は 2 つとも、ビア・ピン・配線の頂点に付けます。部品やビアを動かすと追従します。</p>
         <p><b>部品 U</b>：IC・コネクタなどを置いて、全ピンを並べます。ネットリスト（CSV）を取り込むと、ピンにネットが付き、「既知のつながりを結線で引く」で一覧表の配線が全部画面に出ます。</p>
-        <p><b>ビア A・ピン P</b>：置くだけ。ピンには「IC1-50 /CS0」のように名前を付けられます。<b>色 C</b>：ビア・ピンに印の色（表と裏の対応を示す用）。数字キーで色を選択。<b>ネット割当 N</b>：右でネットを選んでから押す。</p>
+        <p><b>ビア A・ピン P</b>：置くだけ。ピンには「IC1-50 /CS0」のように名前を付けられます。ビア・ピンの印の色（表と裏の対応を示す用）は、選んだあと右の「色」で付けます。<b>ネット割当 N</b>：右でネットを選んでから押す。つながっている先の線にも同じネットが付きます。</p>
+        <p><b>層ごとの表示</b>：画面下のボタン（<kbd>S</kbd>）で、表示する配線を 全層 → 1 層目 → 2 層目 → … と切り替えます（2 層なら 両面／表だけ／裏だけ。多層基板では内層も 1 つずつ）。1 層だけにすると、描く層もその層になります。左の層の一覧でも、層ごとに表示を切り替えられます。</p>
         <p><b>位置合わせ R</b>：左で写真を選び、① 位置の分かっている点 → ② この写真の上の同じ点、を押します。</p>
         <p><b>Apple Pencil</b>：Pencil で描き、指で画面移動・ピンチ・選択します（Pencil を一度使うと自動でこの使い分けになります）。Pencil のホバーでもネットが光ります。</p>
         <p><b>保存</b>：自動。他の人の変更は数秒ごとに取り込みます（同じものを同時に直したときは後の変更が残ります）。</p>

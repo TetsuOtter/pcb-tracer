@@ -1,8 +1,9 @@
 import { netDisplayColor, octilinear, type BoardMeta, type LinkData, type LinkEnd, type Pt, type TraceData } from '@pcb-tracer/shared';
-import type { AnyEnt, BoardStore, Ent } from '../data/board-store';
+import type { AnyEnt, BoardStore, Ent, Writer } from '../data/board-store';
 import type { DataSource } from '../data/source';
 import { newId } from '../data/ids';
 import * as G from './geom';
+import { spreadNet } from './connect';
 import { type FullSpec, localPins, pinWorld, placeFromClicks, rowEndPin, spanPin } from './footprint';
 import {
   TAG_COLORS, defaultPad, defaultVia, endPos, isNode, mergeNets, netOf, newNetEnt, pruneEmptyNets, withNet,
@@ -36,6 +37,11 @@ export class Engine {
   tool: Tool = 'select';
   activeLayer = '';
   hiddenLayers = new Set<string>();
+  /**
+   * 配線を表示する層（null = 全層、層 id = その層だけ）。表裏を同時に見ることは少ないので、ボタン 1 つで
+   * 全層 → 1 層目 → 2 層目 → … → 全層 と切り替える（多層基板では内層も 1 つずつ）。
+   */
+  viewLayer: string | null = null;
   dimOtherLayers = true;
   /** 配線・結線の太さの倍率（画面全体・一時的。保存しない）。 */
   lineScale = 1;
@@ -353,6 +359,7 @@ export class Engine {
     for (const e of all) {
       if (e.kind !== 'via' && e.kind !== 'pad') continue;
       if (e.kind === 'pad' && e.data.layer && this.hiddenLayers.has(e.data.layer)) continue;
+      if (e.kind === 'via' && !this.viaShown(e)) continue;
       const rr = Math.max(e.data.r ?? this.defaultR(e), 4 * k);
       c.globalAlpha = alphaFor(e, e.kind === 'pad' ? e.data.layer : null);
       c.lineWidth = Math.max(2 * k, rr * 0.22);
@@ -604,6 +611,18 @@ export class Engine {
       } else if (touches.length === 1) {
         // 指 1 本は離すまで決めない（2 本目が来たらピンチ、動いたら画面移動、そのまま離したらタップ）。
         this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
+        // ただし、選んであるもの（その折れ点）の上から指でドラッグしたら、それを動かす（iPad での位置の調整）。
+        if (this.tool === 'select' && !this.readonly && this.sel) {
+          const w = this.s2w(sp[0], sp[1]);
+          const hit = this.pick(w, 14);
+          if (hit && hit.ent.id === this.sel) {
+            if (hit.kind === 'vertex' && hit.ent.kind === 'trace') {
+              this.gesture = { kind: 'vertex', id: hit.ent.id, vtx: hit.vtx!, orig: hit.ent };
+              this.selVtx = hit.vtx!;
+              this.request(); this.emitUi();
+            } else if (hit.kind !== 'link') this.startMove(hit.ent, w);
+          }
+        }
       }
       return;
     }
@@ -691,6 +710,14 @@ export class Engine {
     if (ptr?.type === 'touch') {
       const remaining = [...this.pointers.values()].filter((p) => p.type === 'touch');
       if (g?.kind === 'pinch') { if (!remaining.length) this.gesture = null; else this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: remaining[0].x, sy: remaining[0].y }; this.emitUi(); return; }
+      if (g?.kind === 'move' || g?.kind === 'vertex') {
+        const orig = g.kind === 'move' ? g.orig : new Map([[g.id, g.orig]]);
+        this.gesture = null;
+        if (ptr.moved) { this.commitLive(orig); this.emitUi(); this.request(); return; }
+        // 動かさずに離した＝タップ。途中の見た目を戻して、ふつうのタップとして扱う
+        for (const o of orig.values()) this.store.preview(o);
+        this.live.clear();
+      }
       this.gesture = null;
       if (!ptr.moved) {
         // タップ。Pencil を使っているときは指で描かない（選択・強調だけ）。
@@ -699,6 +726,9 @@ export class Engine {
         this.lastTap = { t: now, x: ptr.x, y: ptr.y };
         if (this.penMode) this.selectAt([ptr.x, ptr.y]);
         else this.primary([ptr.x, ptr.y], false, dbl, 'touch');
+        // タップで始まったドラッグ（折れ点・移動）は、指が離れているので残さない（Pencil のホバーで動いてしまう）
+        const g2 = this.gesture as Engine['gesture'];
+        if (g2?.kind === 'move' || g2?.kind === 'vertex') this.gesture = null;
       }
       this.emitUi();
       return;
@@ -721,6 +751,9 @@ export class Engine {
 
   private selectAt(sp: Pt) {
     const hit = this.pick(this.s2w(sp[0], sp[1]), 14);
+    // 選んである配線の折れ点をタップしたら、その点を選ぶ（矢印・ボタンでその点だけ動かす）
+    if (hit && hit.kind === 'vertex' && hit.ent.id === this.sel) { this.selVtx = hit.vtx!; this.request(); this.emitUi(); return; }
+    if ((hit?.ent.id ?? null) !== this.sel) this.selVtx = null;
     this.sel = hit?.ent.id ?? null;
     this.selNet = hit ? netOf(hit.ent) : null;
     this.request(); this.emitUi();
@@ -869,8 +902,10 @@ export class Engine {
         if (!netOf(cur)) w.put(withNet(cur, net));
       }
       const data: TraceData = { layer: this.activeLayer, pts, net, note: '' };
-      w.put({ id: newId('t'), kind: 'trace', data });
+      const id = newId('t');
+      w.put({ id, kind: 'trace', data });
       pruneEmptyNets(this.store, w);
+      this.spread(w, id);
     });
     this.request(); this.emitUi();
   }
@@ -941,8 +976,10 @@ export class Engine {
       for (const e of ends) if (!netOf(wr.get(e.id))) wr.put(withNet(wr.get(e.id)!, net));
       const conf = (prompt('このつながりの根拠（実測 / 写真(複数突合) / 写真 / 推定 / 不明）', '実測') ?? '') as LinkData['conf'];
       const data: LinkData = { a, b: end, net, conf: ['実測', '写真(複数突合)', '写真', '推定', '不明'].includes(conf) ? conf : '', note: '', auto: false };
-      wr.put({ id: newId('k'), kind: 'link', data });
+      const id = newId('k');
+      wr.put({ id, kind: 'link', data });
       pruneEmptyNets(this.store, wr);
+      this.spread(wr, id);
     });
     this.request(); this.emitUi();
   }
@@ -1010,7 +1047,14 @@ export class Engine {
       }
       w.put(withNet(e, this.selNet));
       pruneEmptyNets(this.store, w);
+      if (!cur) this.spread(w, e.id);
     });
+  }
+
+  /** つないだもの（id）とつながっている全体にネットを広げる。広げた数を知らせる。 */
+  private spread(w: Writer, id: string) {
+    const n = spreadNet(this.store, w, [id], (a, b) => confirm(`つながった先に別のネット「${b}」があります。「${a}」に統合しますか？`));
+    if (n) this.toast(`つながっている ${n} 本にもネットを付けました`);
   }
 
   /* ----- 写真の位置合わせ ----- */
@@ -1069,6 +1113,39 @@ export class Engine {
     if (this.trace) { this.trace.pts.pop(); if (!this.trace.pts.length) this.trace = null; }
     else if (this.comp?.clicks.length) this.comp.clicks.pop();
     this.request(); this.emitUi();
+  }
+
+  /** ブラインド・ベリードビア（fromLayer〜toLayer）は、表示している層がその範囲にあるときだけ出す。貫通ビアはいつも出す。 */
+  viaShown(v: Ent<'via'>): boolean {
+    if (!this.viewLayer || !v.data.fromLayer || !v.data.toLayer) return true;
+    const ids = this.board.layers.map((l) => l.id);
+    const [a, b] = [ids.indexOf(v.data.fromLayer), ids.indexOf(v.data.toLayer)].sort((x, y) => x - y);
+    const i = ids.indexOf(this.viewLayer);
+    return a < 0 || b < 0 || (i >= a && i <= b);
+  }
+
+  /** その層だけを表示する（null で全層）。1 層だけにしたら、描く層もその層にする。 */
+  setViewLayer(id: string | null) {
+    this.viewLayer = id && this.layerOf(id) ? id : null;
+    this.hiddenLayers.clear();
+    if (this.viewLayer) {
+      for (const l of this.board.layers) if (l.id !== this.viewLayer) this.hiddenLayers.add(l.id);
+      this.activeLayer = this.viewLayer;
+    }
+    this.request(); this.emitUi();
+  }
+  cycleViewLayer() {
+    const ids = this.board.layers.map((l) => l.id);
+    const i = this.viewLayer ? ids.indexOf(this.viewLayer) : -1;
+    this.setViewLayer(i + 1 < ids.length ? ids[i + 1] : null);
+  }
+  /** 表示の切り替えボタンの文字。2 層なら 両面／表だけ／裏だけ。 */
+  viewLayerLabel(): string {
+    const ls = this.board.layers;
+    if (!this.viewLayer) return ls.length <= 2 ? '両面' : '全層';
+    const l = this.layerOf(this.viewLayer)!;
+    if (ls.length <= 2 && l.side !== 'inner') return l.side === 'top' ? '表だけ' : '裏だけ';
+    return `${l.name}だけ`;
   }
 
   /** 選んだもの（配線の折れ点が選ばれていればその点）を d だけ動かす。矢印キーの微調整。 */
@@ -1174,12 +1251,12 @@ export class Engine {
       this.nudgeSelected(d);
       return;
     }
-    const map: Record<string, Tool> = { v: 'select', t: 'trace', a: 'via', p: 'pad', k: 'link', u: 'component', c: 'paint', n: 'assign', r: 'align', m: 'note' };
+    const map: Record<string, Tool> = { v: 'select', t: 'trace', a: 'via', p: 'pad', k: 'link', u: 'component', n: 'assign', r: 'align', m: 'note' };
     const tool = map[k.toLowerCase()];
     if (tool) { if (tool === 'component' && !this.comp) this.emitUi(); this.setTool(tool); return; }
     if (k.toLowerCase() === 'l') { this.cycleLayer(); return; }
     if (k.toLowerCase() === 'f') { this.fit(); return; }
-    if (/^[0-9]$/.test(k)) { this.paintColor = TAG_COLORS[(+k + 9) % 10]; this.emitUi(); }
+    if (k.toLowerCase() === 's') { this.cycleViewLayer(); return; }
   };
   private onKeyUp = (e: KeyboardEvent) => {
     if (e.key === ' ') { this.spaceDown = false; this.root.classList.remove('pan'); this.setPeek(false); }
