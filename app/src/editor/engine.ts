@@ -1,12 +1,12 @@
-import { netDisplayColor, octilinear, type BoardMeta, type LinkData, type LinkEnd, type Pt, type TraceData } from '@pcb-tracer/shared';
+import { CONFIDENCES, netDisplayColor, octilinear, type BoardMeta, type Confidence, type LinkData, type LinkEnd, type Pt, type TraceData } from '@pcb-tracer/shared';
 import type { AnyEnt, BoardStore, Ent, Writer } from '../data/board-store';
 import type { DataSource } from '../data/source';
 import { newId } from '../data/ids';
 import * as G from './geom';
-import { spreadNet } from './connect';
+import { spreadNet, traceEndNodes } from './connect';
 import { type FullSpec, localPins, pinWorld, placeFromClicks, rowEndPin, spanPin } from './footprint';
 import {
-  TAG_COLORS, defaultPad, defaultVia, endPos, isNode, mergeNets, netOf, newNetEnt, pruneEmptyNets, withNet,
+  TAG_COLORS, defaultPad, defaultVia, endPos, isNode, mergeNets, netOf, newNetEnt, pruneEmptyNets, withNet, type NodeEnt,
 } from './model';
 
 export type Tool = 'select' | 'trace' | 'via' | 'pad' | 'link' | 'component' | 'paint' | 'assign' | 'align' | 'note';
@@ -68,7 +68,12 @@ export class Engine {
   /** Pencil を使ったら、指は画面移動だけにする（手のひらや指で誤って描かないように）。 */
   penMode = false;
   trace: TraceDraft | null = null;
-  linkStart: { end: LinkEnd; net: string | null } | null = null;
+  linkStart: { end: LinkEnd } | null = null;
+  /** 結線の端として配線を押したとき、その配線の先にあるピン・ビア（どれと結ぶかを選んでもらう）。 */
+  linkPick: string[] | null = null;
+  /** これから引く結線の根拠。1 本ごとに聞くと手が止まるので、選んだものを使い続ける。このブラウザに覚える。 */
+  linkConf: Confidence = CONFIDENCES.find((c) => c === localStorage.getItem('pcb-tracer:linkConf')) ?? '実測';
+  setLinkConf(v: Confidence) { this.linkConf = v; localStorage.setItem('pcb-tracer:linkConf', v); this.emitUi(); }
   comp: CompDraft | null = null;
   snap: Pt | null = null;
   cursorWorld: Pt = [0, 0];
@@ -330,15 +335,6 @@ export class Engine {
       c.strokeStyle = this.netColor(t.data.net);
       c.lineWidth = w;
       path(); c.stroke();
-      if (this.sel === t.id) {
-        c.setLineDash([]);
-        c.globalAlpha = 1;
-        t.data.pts.forEach((p, i) => {
-          c.fillStyle = i === this.selVtx ? '#ffeb3b' : '#fff';
-          const s = i === this.selVtx ? 6 : 4;
-          c.fillRect(p[0] - s * k, p[1] - s * k, 2 * s * k, 2 * s * k);
-        });
-      }
     }
     c.setLineDash([]);
     c.lineJoin = 'miter'; c.lineCap = 'butt';
@@ -348,11 +344,11 @@ export class Engine {
       const on = this.isHl(e, hl);
       c.globalAlpha = alphaFor(e, null);
       c.strokeStyle = this.netColor(e.data.net);
-      // 結線は写真で見えない区間なので、点線の直線。導通を測ったもの（実測）は点を詰める。
+      // 結線は写真で見えない区間なので、点線の直線。導通を測ったもの（実測）は点を詰めるが、実線（配線）に見えない間隔は空ける。
       const lw = (on ? 2.6 : 1.6) * k * this.lineScale * (e.data.weight ?? 1);
       c.lineWidth = lw;
       c.lineCap = 'round';
-      c.setLineDash(e.data.conf === '実測' ? [0.01, lw * 2.2] : [0.01, lw * 3.5]);
+      c.setLineDash(e.data.conf === '実測' ? [0.01, lw * 3] : [0.01, lw * 5]);
       c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
       c.setLineDash([]);
       c.lineCap = 'butt';
@@ -386,6 +382,13 @@ export class Engine {
       }
     }
     c.globalAlpha = 1;
+    // 選んだ配線の折れ点。ビア・ピンの丸の中にあっても見えて押せるよう、丸より後に描く
+    const selTrace = traces.find((t) => t.id === this.sel);
+    selTrace?.data.pts.forEach((p, i) => {
+      c.fillStyle = i === this.selVtx ? '#ffeb3b' : '#fff';
+      const s = i === this.selVtx ? 6 : 4;
+      c.fillRect(p[0] - s * k, p[1] - s * k, 2 * s * k, 2 * s * k);
+    });
     this.drawNotes(k);
     // 下書き
     if (this.trace?.pts.length) {
@@ -398,6 +401,12 @@ export class Engine {
       c.strokeStyle = '#ffffff'; c.lineWidth = 1.6 * k; c.setLineDash([7 * k, 4 * k, 1.5 * k, 4 * k]);
       c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke(); c.setLineDash([]);
     }
+    this.linkCandidates().forEach((n, i) => {
+      const rr = Math.max(n.data.r ?? this.defaultR(n), 4 * k) + 6 * k;
+      c.strokeStyle = '#ffeb3b'; c.lineWidth = 2.5 * k;
+      c.beginPath(); c.arc(n.data.x, n.data.y, rr, 0, Math.PI * 2); c.stroke();
+      this.text(String(i + 1), n.data.x - rr - 12 * k, n.data.y + rr, k, '#ffeb3b', 15);
+    });
     if (this.comp) this.drawCompPreview(k);
     if (this.snap) { c.strokeStyle = '#ffeb3b'; c.lineWidth = 2 * k; c.beginPath(); c.arc(this.snap[0], this.snap[1], 9 * k, 0, Math.PI * 2); c.stroke(); }
     if (this.tool === 'align') this.drawAlign(k);
@@ -525,6 +534,15 @@ export class Engine {
         if (!e) continue;
         if ((p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) || G.dist(p, e.data.at) < tol) return { ent: e, kind: 'note', pt: e.data.at };
       }
+    }
+    // 選んである配線の折れ点は、ビア・ピンの丸の中にあってもつかめるように先に見る。
+    const selTrace = this.tool === 'select' && !this.readonly && !opts.nodesOnly && this.sel && this.sel !== opts.exclude ? this.store.get(this.sel, 'trace') : undefined;
+    if (selTrace && !this.hiddenLayers.has(selTrace.data.layer)) {
+      selTrace.data.pts.forEach((q, i) => {
+        const d = G.dist(p, q);
+        if (d < tol && d < bd) { bd = d; best = { ent: selTrace, kind: 'vertex', pt: [...q] as Pt, vtx: i }; }
+      });
+      if (best) return best;
     }
     for (const e of this.store.values()) {
       if (e.id === opts.exclude || !isNode(e)) continue;
@@ -688,7 +706,8 @@ export class Engine {
     // ホバー（マウス・Pencil のホバー）
     const drawing = this.tool === 'trace' || this.tool === 'via' || this.tool === 'pad' || this.tool === 'link' || this.tool === 'align' || this.tool === 'component';
     const hit = this.pick(w, 10);
-    let snap: Pt | null = drawing && hit && hit.kind !== 'comp' ? hit.pt : null;
+    const snappable = !!hit && (this.tool === 'link' ? hit.kind === 'node' : hit.kind !== 'comp');
+    let snap: Pt | null = drawing && snappable ? hit!.pt : null;
     if (this.trace && !hit && e.shiftKey) snap = G.constrain45(this.trace.pts[this.trace.pts.length - 1], w);
     if (this.trace) this.trace.cursor = snap ?? w;
     this.snap = snap;
@@ -791,7 +810,7 @@ export class Engine {
       case 'trace': return this.traceClick(w, hit && hit.kind !== 'comp' && hit.kind !== 'link' ? hit : null, shift, dbl);
       case 'via':
       case 'pad': return this.placeNode(w, hit);
-      case 'link': return this.linkClick(w, hit && hit.kind !== 'comp' && hit.kind !== 'link' ? hit : null);
+      case 'link': return this.linkClick(w, hit);
       case 'component': return this.compClick(hit && hit.kind === 'node' ? hit.pt : w);
       case 'paint':
         if (hit && isNode(hit.ent)) {
@@ -961,29 +980,42 @@ export class Engine {
 
   /* ----- 結線（見えない区間） ----- */
   private linkClick(w: Pt, hit: Hit | null) {
-    const end: LinkEnd = hit
-      ? { ref: hit.ent.id, vtx: hit.kind === 'vertex' ? hit.vtx! : null, pt: hit.pt }
-      : { ref: null, vtx: null, pt: w };
-    if (hit?.kind === 'seg') { this.toast('結線の端は、ビア・ピン・配線の頂点にしてください'); return; }
-    if (!this.linkStart) {
-      this.linkStart = { end, net: hit ? netOf(hit.ent) : null };
-      this.request(); this.emitUi();
-      return;
+    if (hit && isNode(hit.ent)) { this.linkTo(hit.ent.id); return; }
+    this.linkPick = null;
+    if (hit?.ent.kind === 'trace') {
+      const cands = traceEndNodes(this.store, hit.ent.id, w).filter((n) => n.id !== this.linkStart?.end.ref);
+      if (cands.length === 1) { this.linkTo(cands[0].id); return; }
+      if (cands.length) { this.linkPick = cands.map((n) => n.id); this.message = ''; }
+      else this.toast('この配線の先に、結べるピン・ビアがありません。先に配線の端にピンかビアを置いてください');
+    } else this.toast('結線の端は、ピンかビアを押してください');
+    this.request(); this.emitUi();
+  }
+
+  /** 選んでもらっている端の候補（選ぶ間に消されたものは除く）。 */
+  linkCandidates(): NodeEnt[] {
+    return (this.linkPick ?? []).map((id) => this.store.get(id)).filter(isNode);
+  }
+
+  /** ピン・ビアを結線の端にする。1 つ目なら始点、2 つ目なら結線を引く。 */
+  linkTo(id: string) {
+    const n = this.store.get(id);
+    this.linkPick = null;
+    if (!isNode(n)) { this.request(); this.emitUi(); return; }
+    const end: LinkEnd = { ref: n.id, vtx: null, pt: [n.data.x, n.data.y] };
+    const a = this.linkStart?.end;
+    this.linkStart = a ? null : { end };
+    if (a && a.ref !== end.ref) {
+      this.store.transact((wr) => {
+        const ends = [a, end].map((x) => wr.get(x.ref!)).filter(Boolean) as AnyEnt[];
+        const net = this.resolveNet(wr, ends);
+        for (const e of ends) if (!netOf(wr.get(e.id))) wr.put(withNet(wr.get(e.id)!, net));
+        const data: LinkData = { a, b: end, net, conf: this.linkConf, note: '', auto: false };
+        const lid = newId('k');
+        wr.put({ id: lid, kind: 'link', data });
+        pruneEmptyNets(this.store, wr);
+        this.spread(wr, lid);
+      });
     }
-    const a = this.linkStart.end;
-    this.linkStart = null;
-    if (a.ref && a.ref === end.ref && a.vtx === end.vtx) { this.request(); this.emitUi(); return; }
-    this.store.transact((wr) => {
-      const ends = [a, end].map((x) => (x.ref ? wr.get(x.ref) : undefined)).filter(Boolean) as AnyEnt[];
-      const net = this.resolveNet(wr, ends);
-      for (const e of ends) if (!netOf(wr.get(e.id))) wr.put(withNet(wr.get(e.id)!, net));
-      const conf = (prompt('このつながりの根拠（実測 / 写真(複数突合) / 写真 / 推定 / 不明）', '実測') ?? '') as LinkData['conf'];
-      const data: LinkData = { a, b: end, net, conf: ['実測', '写真(複数突合)', '写真', '推定', '不明'].includes(conf) ? conf : '', note: '', auto: false };
-      const id = newId('k');
-      wr.put({ id, kind: 'link', data });
-      pruneEmptyNets(this.store, wr);
-      this.spread(wr, id);
-    });
     this.request(); this.emitUi();
   }
 
@@ -1097,7 +1129,7 @@ export class Engine {
   setTool(t: Tool) {
     if (this.trace && t !== 'trace') this.finishTrace(null);
     if (t !== 'component') this.comp = null;
-    if (t !== 'link') this.linkStart = null;
+    if (t !== 'link') { this.linkStart = null; this.linkPick = null; }
     this.tool = t;
     this.alignPend = null;
     this.snap = null;
@@ -1106,6 +1138,7 @@ export class Engine {
 
   cancel() {
     if (this.trace) this.trace = null;
+    else if (this.linkPick) this.linkPick = null;
     else if (this.linkStart) this.linkStart = null;
     else if (this.comp) { if (this.comp.clicks.length) this.comp.clicks.pop(); else this.comp = null; }
     else if (this.alignPend) this.alignPend = null;
