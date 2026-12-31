@@ -77,11 +77,17 @@ jobs:
               else
                 echo 'list-objects-v2: 失敗'; cat s3.err
               fi
-              echo '--- 診断: Cloudflare API（plan 用トークン）で見た R2 のバケット'
-              printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" \
-                | curl -sS -H @- "https://api.cloudflare.com/client/v4/accounts/${TF_VAR_account_id}/r2/buckets" \
-                | jq -r 'if .success then "バケット: " + ([.result.buckets[] | "\(.name)(\(.jurisdiction // "default"), \(.location // "?"))"] | join(", ")) else "失敗: " + ([.errors[] | "\(.code) \(.message)"] | join("; ")) end' \
-                || echo 'Cloudflare API に問い合わせられなかった'
+              echo '--- 診断: Cloudflare API（plan 用トークン）'
+              cf() { # パス jq式 → 1 行
+                printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" \
+                  | curl -sS -H @- "https://api.cloudflare.com/client/v4$1" \
+                  | jq -r "if .success then $2 else \"失敗: \" + ([.errors[] | \"\\(.code) \\(.message)\"] | join(\"; \")) end" \
+                  || echo 'Cloudflare API に問い合わせられなかった'
+              }
+              printf 'アカウントのトークンとして: '; cf "/accounts/${TF_VAR_account_id}/tokens/verify" '"有効（" + .result.status + "）"'
+              printf 'ユーザーのトークンとして: '; cf "/user/tokens/verify" '"有効（" + .result.status + "）"'
+              printf 'D1: '; cf "/accounts/${TF_VAR_account_id}/d1/database" '[.result[].name] | join(", ")'
+              printf 'R2: '; cf "/accounts/${TF_VAR_account_id}/r2/buckets" '[.result.buckets[] | "\(.name)(\(.jurisdiction // "default"), \(.location // "?"))"] | join(", ")'
             } >> plan.log 2>&1
           fi
           # PR のコメントはログと違って自動で伏せ字にならないので、アカウント ID と鍵の ID を伏せる。
