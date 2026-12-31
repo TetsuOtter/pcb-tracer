@@ -19,8 +19,9 @@
     {
       "binding": "DB",
       "database_name": "pcb-tracer",
-      // D1 そのものは infra/（Terraform）が管理する。ID は infra/main.tf の import と同じ。
-      "database_id": "a9a8a459-3822-4a71-bd82-236922a4ddff",
+      // D1 そのものは infra/（Terraform）が作る。本番の ID はデプロイのときに deploy.yml が名前から引いて
+      // ここを書き換える（コミットはしない）。この値はローカル（wrangler dev）の .wrangler/ の中の名前にだけ使う。
+      "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "migrations"
     }
   ],

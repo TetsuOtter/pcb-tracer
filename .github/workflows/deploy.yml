@@ -131,6 +131,17 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      # 本番の D1 の ID を名前から引いて wrangler.jsonc に入れる（D1 は Terraform が作るので ID をコミットしない）。
+      - name: Resolve D1 database ID
+        run: |
+          name=$(node -e 'const s=require("fs").readFileSync("wrangler.jsonc","utf8");const m=s.match(/"database_name":\s*"([^"]+)"/);console.log(m[1])')
+          id=$(printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" \
+            | curl -sS -H @- "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database?name=${name}" \
+            | jq -r --arg n "$name" '[.result[]? | select(.name == $n) | .uuid] | if length == 1 then .[0] else empty end')
+          if ! [[ "$id" =~ ^[0-9a-f-]{36}$ ]]; then echo "D1 $name が見つからない（infra-apply はまだ？）"; exit 1; fi
+          sed -i -E "s/(\"database_id\": \")[0-9a-f-]{36}(\")/\1${id}\2/" wrangler.jsonc
+          grep -q "\"database_id\": \"$id\"" wrangler.jsonc
+          echo "D1 $name: $id"
       # 新しいコードが新しい列・表を前提にするので、Worker より先に migration を流す。
       # migration は前のコードでも動く形（列・表の追加だけ）で書く（docs/infra.md）。
       - run: npx wrangler d1 migrations apply DB --remote

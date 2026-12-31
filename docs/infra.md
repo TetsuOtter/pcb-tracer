@@ -142,9 +142,9 @@ scripts/set-secrets.sh --step r2_read,r2_rw   # 指定した手順だけ聞き�
 
 ### 5. デプロイする
 
-main に push する。初回は plan に D1 の取り込みと写真のバケットの作成が出るので、Job summary を確かめて `infra-apply` を承認する。続けて `deploy` が走る。
+main に push する。初回は plan に D1 と写真のバケットの作成が出るので、Job summary を確かめて `infra-apply` を承認する。続けて `deploy` が走る。
 
-初回の apply は、`wrangler d1 create` で先に作った D1（`infra/main.tf` の `import`）を取り込み、写真のバケット `pcb-tracer-photos` を作る。D1 と写真のバケットは `prevent_destroy` なので、Terraform からは消せない（消すなら設定から外してから）。
+初回の apply は、D1 `pcb-tracer` と写真のバケット `pcb-tracer-photos` を作る。D1 の ID はコミットしない：`deploy` が名前から Cloudflare の API で引き、その場で `wrangler.jsonc` の `database_id` を書き換えてから migration とデプロイを行う（コミットされている値はローカル開発用の仮の値）。D1 と写真のバケットは `prevent_destroy` なので、Terraform からは消せない（消すなら設定から外してから）。
 
 ログに出る `https://pcb-tracer.<サブドメイン>.workers.dev` を開き、GitHub でログインできることを確かめる。OAuth App の URL を仮にしていたら、ここで直す。
 

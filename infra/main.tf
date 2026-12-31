@@ -1,4 +1,5 @@
-# 写真以外のデータ（プロジェクト・基板・配線など）。名前と ID は wrangler.jsonc の d1_databases と一致させる。
+# 写真以外のデータ（プロジェクト・基板・配線など）。名前は wrangler.jsonc の d1_databases と一致させる
+# （ID はデプロイのときに deploy.yml が名前から引いて wrangler.jsonc に入れる）。
 resource "cloudflare_d1_database" "main" {
   account_id            = var.account_id
   name                  = "pcb-tracer"
@@ -10,12 +11,6 @@ resource "cloudflare_d1_database" "main" {
     # 置き場所の希望は作るときにしか効かない。後から変わって見えても作り直さない。
     ignore_changes = [primary_location_hint]
   }
-}
-
-# 2026-12-31 に wrangler d1 create で作ったものを取り込む（取り込んだ後は消してよい）。
-import {
-  to = cloudflare_d1_database.main
-  id = "${var.account_id}/a9a8a459-3822-4a71-bd82-236922a4ddff"
 }
 
 # 写真。名前は wrangler.jsonc の r2_buckets と一致させる。
