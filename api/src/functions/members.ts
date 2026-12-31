@@ -19,6 +19,7 @@ function parseGithubId(s: string): number {
 export const members: RouteDef = {
   name: 'members',
   route: 'projects/{projectId}/members',
+  noToken: ['POST'],
   handlers: {
     POST: async ({ req, deps, user }) => {
       const p = req.params.projectId;
@@ -65,6 +66,7 @@ export const members: RouteDef = {
 export const member: RouteDef = {
   name: 'member',
   route: 'projects/{projectId}/members/{githubId}',
+  noToken: ['PATCH', 'DELETE'],
   handlers: {
     PATCH: async ({ req, deps, user }) => {
       const p = req.params.projectId;

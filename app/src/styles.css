@@ -110,3 +110,14 @@ kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 3
 .drop-hint > div { background: #1b2230; color: #fff; padding: 14px 20px; border-radius: 8px; font-size: 15px; box-shadow: 0 4px 24px rgba(0, 0, 0, .5); }
 
 .peers { color: #6fdc8c; white-space: nowrap; }
+.notes { max-height: 22vh; overflow: auto; margin-bottom: 6px; }
+.notes .row { cursor: pointer; }
+.badge { background: #ffb020; color: #111; border-radius: 9px; padding: 0 7px; font-size: 11px; font-weight: 700; }
+.content.narrow { max-width: 760px; }
+.card h3 { margin: 0 0 8px; }
+code.token { background: #0d1016; border: 1px solid #333a48; padding: 4px 8px; border-radius: 4px; font-size: 12px; word-break: break-all; user-select: all; }
+pre.code { background: #0d1016; border: 1px solid #333a48; padding: 8px 10px; border-radius: 4px; font-size: 12px; overflow: auto; user-select: all; }
+.picks { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 8px; }
+table.tokens { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.tokens th, table.tokens td { text-align: left; padding: 6px 6px; border-bottom: 1px solid #2a303c; }
+code.token.big { font-size: 20px; letter-spacing: 2px; }

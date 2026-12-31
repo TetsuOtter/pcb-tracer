@@ -6,10 +6,14 @@ import { LocalSource } from './data/local';
 import { ProjectList } from './pages/ProjectList';
 import { ProjectPage } from './pages/ProjectPage';
 import { EditorPage } from './pages/EditorPage';
+import { ApprovePage, TokensPage } from './pages/TokensPage';
 
-type Route = { page: 'home' } | { page: 'project'; pid: string } | { page: 'board'; pid: string; bid: string };
+type Route = { page: 'home' } | { page: 'ai' } | { page: 'approve'; code: string } | { page: 'project'; pid: string } | { page: 'board'; pid: string; bid: string };
 
 function parseRoute(): Route {
+  const a = location.hash.match(/^#\/ai\/approve\?code=([A-Za-z0-9-]+)/);
+  if (a) return { page: 'approve', code: a[1] };
+  if (location.hash.startsWith('#/ai')) return { page: 'ai' };
   const m = location.hash.match(/^#\/p\/([^/]+)(?:\/b\/([^/?]+))?/);
   if (!m) return { page: 'home' };
   return m[2] ? { page: 'board', pid: decodeURIComponent(m[1]), bid: decodeURIComponent(m[2]) } : { page: 'project', pid: decodeURIComponent(m[1]) };
@@ -83,6 +87,8 @@ export function App() {
     <ModeBadge src={src} user={user} onServer={useServer} />
   );
   if (route.page === 'board') return <EditorPage key={route.pid + route.bid} src={src} user={user} pid={route.pid} bid={route.bid} />;
+  if (route.page === 'approve' && src.mode === 'remote') return <ApprovePage src={src} header={header} code={route.code} />;
+  if (route.page === 'ai' && src.mode === 'remote') return <TokensPage src={src} header={header} />;
   if (route.page === 'project') return <ProjectPage key={route.pid} src={src} user={user} pid={route.pid} header={header} />;
   return <ProjectList src={src} user={user} header={header} />;
 }
@@ -99,6 +105,7 @@ function ModeBadge({ src, user, onServer }: { src: DataSource; user: UserInfo; o
         </>
       ) : (
         <>
+          <a className="btn small" href="#/ai" title="ローカルの AI（Claude Code など）・CLI から使うための API トークン">AI 連携</a>
           {user.avatarUrl && <img className="avatar" src={user.avatarUrl} alt="" />}
           <span>{user.login}</span>
           <form method="post" action="/auth/logout" style={{ display: 'inline' }}><button className="btn small" type="submit">ログアウト</button></form>

@@ -8,14 +8,14 @@ import {
   TAG_COLORS, defaultPad, defaultVia, endPos, isNode, mergeNets, netOf, newNetEnt, pruneEmptyNets, withNet,
 } from './model';
 
-export type Tool = 'select' | 'trace' | 'via' | 'pad' | 'link' | 'component' | 'paint' | 'assign' | 'align';
+export type Tool = 'select' | 'trace' | 'via' | 'pad' | 'link' | 'component' | 'paint' | 'assign' | 'align' | 'note';
 
 export interface View { s: number; tx: number; ty: number }
 
 /** 吸着・選択の対象。vtx は配線の頂点、seg は配線の線分上の点。 */
 export interface Hit {
   ent: AnyEnt;
-  kind: 'node' | 'vertex' | 'seg' | 'link' | 'comp';
+  kind: 'node' | 'vertex' | 'seg' | 'link' | 'comp' | 'note';
   pt: Pt;
   vtx?: number;
   segIndex?: number;
@@ -39,6 +39,12 @@ export class Engine {
   dimOtherLayers = true;
   /** 配線・結線の太さの倍率（画面全体・一時的。保存しない）。 */
   lineScale = 1;
+  /** 吹き出しメモの表示: 未解決だけ・全部・出さない。 */
+  notesMode: 'open' | 'all' | 'none' = 'open';
+  /** 新しく書くメモの書き手（ログイン中の login）。 */
+  author = '';
+  /** 最後に描いた吹き出しの範囲（基板の座標）。当たり判定に使う。 */
+  private noteRects = new Map<string, [number, number, number, number]>();
   sel: string | null = null;
   selNet: string | null = null;
   hover: { net: string | null; id: string | null } = { net: null, id: null };
@@ -360,6 +366,7 @@ export class Engine {
       }
     }
     c.globalAlpha = 1;
+    this.drawNotes(k);
     // 下書き
     if (this.trace?.pts.length) {
       const pts = [...this.trace.pts, this.trace.cursor ?? this.trace.pts[this.trace.pts.length - 1]];
@@ -374,6 +381,70 @@ export class Engine {
     if (this.comp) this.drawCompPreview(k);
     if (this.snap) { c.strokeStyle = '#ffeb3b'; c.lineWidth = 2 * k; c.beginPath(); c.arc(this.snap[0], this.snap[1], 9 * k, 0, Math.PI * 2); c.stroke(); }
     if (this.tool === 'align') this.drawAlign(k);
+  }
+
+  /** 吹き出しメモ。拡大縮小しても画面上で同じ大きさに見えるよう、寸法は画面の画素 × k で決める。 */
+  private drawNotes(k: number) {
+    const c = this.ctx;
+    this.noteRects.clear();
+    if (this.notesMode === 'none') return;
+    const FS = 12, LH = 16, PAD = 7;
+    for (const e of this.store.all('note')) {
+      const d = e.data, sel = this.sel === e.id;
+      if (d.resolved && this.notesMode !== 'all' && !sel) continue;
+      if (d.layer && this.hiddenLayers.has(d.layer)) continue;
+      const color = d.color ?? (d.resolved ? '#8a93a6' : '#ffb020');
+      const [ax, ay] = d.at;
+      const off = d.offset ?? [18, -14];
+      c.font = `500 ${FS * k}px -apple-system, "Hiragino Sans", sans-serif`;
+      const maxW = (sel ? 340 : 230) * k;
+      const head = `${d.resolved ? '✓ ' : ''}${d.author || '?'}`;
+      const lines: string[] = [];
+      for (const para of d.text.split('\n')) {
+        let cur = '';
+        for (const ch of para) {
+          if (c.measureText(cur + ch).width > maxW && cur) { lines.push(cur); cur = ch; } else cur += ch;
+        }
+        lines.push(cur);
+      }
+      const maxLines = sel ? 40 : 4;
+      if (lines.length > maxLines) { lines.length = maxLines; lines[maxLines - 1] += ' …'; }
+      const w = Math.max(c.measureText(head).width, ...lines.map((l) => c.measureText(l).width)) + 2 * PAD * k;
+      const h = ((lines.length + 1) * LH + 2 * PAD - 4) * k;
+      // 位置を決めていない吹き出しは、画面の右端からはみ出すなら点の左に出す。
+      const right = (this.root.clientWidth - this.view.tx) / this.view.s;
+      const flip = !d.offset && ax + off[0] * k + w > right;
+      const bx = flip ? ax - off[0] * k - w : ax + off[0] * k, by = ay + off[1] * k - h;
+      c.globalAlpha = d.resolved ? 0.55 : 1;
+      // しっぽ（指している点から吹き出しの角へ）
+      c.fillStyle = '#161a22';
+      c.strokeStyle = color;
+      c.lineWidth = (sel ? 2.4 : 1.4) * k;
+      c.beginPath();
+      c.moveTo(ax, ay);
+      const tx0 = flip ? bx + w - 18 * k : bx + 6 * k;
+      c.lineTo(tx0, by + h);
+      c.lineTo(tx0 + 12 * k, by + h);
+      c.closePath();
+      c.fill(); c.stroke();
+      c.beginPath();
+      c.roundRect(bx, by, w, h, 6 * k);
+      c.globalAlpha = (d.resolved ? 0.55 : 1) * 0.94;
+      c.fill();
+      c.globalAlpha = d.resolved ? 0.55 : 1;
+      c.stroke();
+      c.textBaseline = 'top';
+      c.fillStyle = color;
+      c.font = `700 ${(FS - 1) * k}px -apple-system, "Hiragino Sans", sans-serif`;
+      c.fillText(head, bx + PAD * k, by + PAD * k);
+      c.fillStyle = '#eef1f6';
+      c.font = `500 ${FS * k}px -apple-system, "Hiragino Sans", sans-serif`;
+      lines.forEach((l, i) => c.fillText(l, bx + PAD * k, by + (PAD + LH * (i + 1)) * k));
+      c.textBaseline = 'alphabetic';
+      c.beginPath(); c.arc(ax, ay, 3.5 * k, 0, Math.PI * 2); c.fillStyle = color; c.fill();
+      c.globalAlpha = 1;
+      this.noteRects.set(e.id, [bx, by, bx + w, by + h]);
+    }
   }
 
   defaultR(e: AnyEnt): number {
@@ -427,6 +498,14 @@ export class Engine {
   pick(p: Pt, tolPx = 10, opts: { exclude?: string; nodesOnly?: boolean } = {}): Hit | null {
     const tol = tolPx / this.view.s;
     let best: Hit | null = null, bd = Infinity;
+    // 吹き出しは一番手前に描くので先に見る。描く道具のときは吸着の邪魔になるので見ない。
+    if ((this.tool === 'select' || this.tool === 'note') && !opts.nodesOnly) {
+      for (const [id, [x0, y0, x1, y1]] of this.noteRects) {
+        const e = this.store.get(id, 'note');
+        if (!e) continue;
+        if ((p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) || G.dist(p, e.data.at) < tol) return { ent: e, kind: 'note', pt: e.data.at };
+      }
+    }
     for (const e of this.store.values()) {
       if (e.id === opts.exclude || !isNode(e)) continue;
       if (e.kind === 'pad' && e.data.layer && this.hiddenLayers.has(e.data.layer)) continue;
@@ -645,7 +724,7 @@ export class Engine {
         }
         this.sel = hit?.ent.id ?? null;
         this.selNet = hit ? netOf(hit.ent) : null;
-        if (hit && !this.readonly && (hit.kind === 'node' || hit.kind === 'comp')) this.startMove(hit.ent, w);
+        if (hit && !this.readonly && (hit.kind === 'node' || hit.kind === 'comp' || hit.kind === 'note')) this.startMove(hit.ent, w);
         else if (!hit && ptype === 'mouse') this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
         if (dbl && hit) { const n = netOf(hit.ent); if (n) this.zoomToNet(n); }
         this.request(); this.emitUi();
@@ -664,7 +743,33 @@ export class Engine {
         return;
       case 'assign': return this.assignClick(hit);
       case 'align': return this.alignClick(w, hit);
+      case 'note': return this.noteClick(w, hit);
     }
+  }
+
+  /** 押したところにメモを置く。既存のメモを押したら選ぶ。ピン・ビア・部品の上なら、それについてのメモにする。 */
+  private noteClick(w: Pt, hit: Hit | null) {
+    if (hit?.kind === 'note') { this.sel = hit.ent.id; this.request(); this.emitUi(); return; }
+    const text = prompt('メモ（ここへの指示・質問・気づき）', '');
+    if (!text?.trim()) return;
+    const ref = hit && (hit.kind === 'node' || hit.kind === 'comp') ? hit.ent.id : null;
+    const at: Pt = hit?.kind === 'node' ? hit.pt : w;
+    const id = newId('m');
+    this.store.transact((wr) => wr.put({ id, kind: 'note', data: { at, text: text.trim(), author: this.author || '?', offset: null, ref, layer: null, resolved: false, color: null } } as AnyEnt));
+    this.sel = id;
+    this.request(); this.emitUi();
+  }
+
+  /** メモを選んで画面の中央に出す。 */
+  showNote(id: string) {
+    const n = this.store.get(id, 'note');
+    if (!n) return;
+    this.sel = id;
+    const r = this.root.getBoundingClientRect();
+    if (this.view.s < 0.5) this.view.s = 0.5;
+    this.view.tx = r.width / 2 - n.data.at[0] * this.view.s - 120;
+    this.view.ty = r.height / 2 - n.data.at[1] * this.view.s + 60;
+    this.request(); this.emitUi();
   }
 
   private startMove(ent: AnyEnt, w: Pt) {
@@ -691,6 +796,8 @@ export class Engine {
         this.liveSet(o, { ...o.data, x: o.data.x + dx, y: o.data.y + dy });
       } else if (o.kind === 'component') {
         this.liveSet(o, { ...o.data, place: { ...o.data.place, origin: [o.data.place.origin[0] + dx, o.data.place.origin[1] + dy] } });
+      } else if (o.kind === 'note') {
+        this.liveSet(o, { ...o.data, at: [o.data.at[0] + dx, o.data.at[1] + dy] });
       }
     }
     for (const id of g.ids) {
@@ -1002,7 +1109,7 @@ export class Engine {
     if (k === 'Enter' && this.trace) { this.finishTrace(null); return; }
     if (k === 'Backspace' && (this.trace || this.comp)) { e.preventDefault(); this.backstep(); return; }
     if ((k === 'Delete' || k === 'Backspace') && this.sel) { e.preventDefault(); this.deleteSelected(); return; }
-    const map: Record<string, Tool> = { v: 'select', t: 'trace', a: 'via', p: 'pad', k: 'link', u: 'component', c: 'paint', n: 'assign', r: 'align' };
+    const map: Record<string, Tool> = { v: 'select', t: 'trace', a: 'via', p: 'pad', k: 'link', u: 'component', c: 'paint', n: 'assign', r: 'align', m: 'note' };
     const tool = map[k.toLowerCase()];
     if (tool) { if (tool === 'component' && !this.comp) this.emitUi(); this.setTool(tool); return; }
     if (k.toLowerCase() === 'l') { this.cycleLayer(); return; }

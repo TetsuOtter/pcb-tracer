@@ -1,5 +1,5 @@
 import type {
-  BoardMeta, ChangesRequest, EntitiesResponse, Layer, Member, PhotoUrlResponse, ProjectDetail, ProjectSummary, Role,
+  ApiTokenInfo, CliApproveRequest, CliRequestInfo, CreateTokenRequest, CreateTokenResponse, BoardMeta, ChangesRequest, EntitiesResponse, Layer, Member, PhotoUrlResponse, ProjectDetail, ProjectSummary, Role,
   UploadUrlResponse, UserInfo,
 } from '@pcb-tracer/shared';
 import type { DataSource } from './source';
@@ -32,6 +32,20 @@ const b = (pid: string, bid: string) => `${p(pid)}/boards/${encodeURIComponent(b
 
 /** 読み出し用 SAS URL は 1 時間で切れるので、少し手前で取り直す。 */
 const urlCache = new Map<string, { url: string; until: number }>();
+
+/** AI・CLI 用の API トークン（サーバのときだけ）。 */
+export const tokensApi = {
+  list: () => call<ApiTokenInfo[]>('GET', '/tokens'),
+  create: (req: CreateTokenRequest) => call<CreateTokenResponse>('POST', '/tokens', req),
+  revoke: (id: string) => call<void>('DELETE', `/tokens/${encodeURIComponent(id)}`),
+};
+
+/** CLI のブラウザ承認ログイン。 */
+export const cliLoginApi = {
+  request: (code: string) => call<CliRequestInfo>('GET', `/cli/requests/${encodeURIComponent(code)}`),
+  approve: (req: CliApproveRequest) => call<void>('POST', '/cli/approve', req),
+  deny: (userCode: string) => call<void>('POST', '/cli/deny', { userCode }),
+};
 
 export class RemoteSource implements DataSource {
   readonly mode = 'remote' as const;

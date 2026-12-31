@@ -146,3 +146,74 @@ describe('同時編集の知らせ（基板ごとの部屋）', () => {
     expect((await mf.dispatchFetch(url, { headers: { Upgrade: 'websocket', cookie: session, origin: 'https://evil.test' } })).status).toBe(403);
   });
 });
+
+// AI・CLI からの利用。本物の CLI（cli/pcbt.mjs）を別のプロセスで動かし、workerd の Worker に HTTP でつなぐ。
+describe('CLI（API トークン）', () => {
+  const run = async (base: string, token: string, args: string[], stdin?: string) => {
+    const { spawn } = await import('node:child_process');
+    return new Promise<{ code: number; out: string; err: string }>((resolve) => {
+      const p = spawn(process.execPath, [join(ROOT, 'cli/pcbt.mjs'), ...args], { env: { ...process.env, PCBT_URL: base, PCBT_TOKEN: token, PCBT_CONFIG: join(ROOT, 'node_modules/.pcbt-test.json'), PCBT_AUTHOR: 'claude' } });
+      let out = '', err = '';
+      p.stdout.on('data', (d) => (out += d));
+      p.stderr.on('data', (d) => (err += d));
+      p.on('close', (code) => resolve({ code: code ?? -1, out, err }));
+      p.stdin.end(stdin ?? '');
+    });
+  };
+  const json = (r: { code: number; out: string; err: string }) => {
+    if (r.code !== 0) throw new Error(`pcbt が失敗: ${r.err}`);
+    return JSON.parse(r.out);
+  };
+
+  it('画面で作ったトークンで、名前で基板を指して、ピン間の配線・結線・吹き出しメモを書き、読み返せる', async () => {
+    const base = String(await mf.ready).replace(/\/$/, '');
+    const session = await login();
+    const hdr = { cookie: session, origin: ORIGIN, 'content-type': 'application/json' };
+    const post = async (path: string, body: unknown) => (await mf.dispatchFetch(`${ORIGIN}/api${path}`, { method: 'POST', headers: hdr, body: JSON.stringify(body) })).json() as Promise<any>;
+    const p = await post('/projects', { name: 'CLI 基板' });
+    const b = await post(`/projects/${p.id}/boards`, { name: 'CONT', layers: [{ id: 'L1', name: '表', side: 'top', color: '#f00' }, { id: 'L2', name: '裏', side: 'bottom', color: '#00f' }] });
+    const pad = (id: string, x: number, label: string) => ({ id, kind: 'pad', data: { x, y: 0, r: 5, shape: 'round', layer: null, label, comp: null, pin: null, net: null, tag: null, note: '' } });
+    await post(`/projects/${p.id}/boards/${b.id}/changes`, { upserts: [pad('pA', 0, 'TP1'), pad('pB', 100, 'TP2'), pad('pC', 200, 'TP3')], deletes: [] });
+    const t = await post('/tokens', { name: 'claude', role: 'editor', projects: [p.id], days: 1 });
+
+    expect(json(await run(base, t.token, ['whoami']))).toMatchObject({ login: 'tester' });
+    expect(json(await run(base, t.token, ['boards', 'CLI 基板']))).toEqual([expect.objectContaining({ id: b.id, name: 'CONT' })]);
+
+    const tr = json(await run(base, t.token, ['trace', 'CLI 基板', 'CONT', '--layer', 'L1', '--pts', '0,0 50,20 100,0', '--net', 'SIG']));
+    const lk = json(await run(base, t.token, ['link', 'CLI 基板', 'CONT', '--a', 'TP2', '--b', 'TP3']));
+    expect(lk.net).toBe(null);
+    json(await run(base, t.token, ['assign', 'CLI 基板', 'CONT', 'TP1', 'TP2', 'TP3', lk.id, '--net', 'SIG']));
+    const nt = json(await run(base, t.token, ['note', 'CLI 基板', 'CONT', '--ref', 'TP3', '--text', 'TP3 と IC5-12 の導通を測ってください']));
+
+    const nl = json(await run(base, t.token, ['netlist', 'CLI 基板', 'CONT']));
+    expect(nl).toEqual([{ id: tr.net, net: 'SIG', pins: ['TP1', 'TP2', 'TP3'], vias: 0, traces: 1, links: 1 }]);
+    const notes = json(await run(base, t.token, ['notes', 'CLI 基板', 'CONT']));
+    expect(notes).toEqual([expect.objectContaining({ id: nt.id, at: [200, 0], ref: 'pC', author: 'claude', resolved: false, text: 'TP3 と IC5-12 の導通を測ってください' })]);
+    json(await run(base, t.token, ['resolve', 'CLI 基板', 'CONT', nt.id]));
+    expect(json(await run(base, t.token, ['notes', 'CLI 基板', 'CONT']))).toEqual([]);
+
+    // 画面（cookie）からも同じものが見える
+    const ents = (await (await mf.dispatchFetch(`${ORIGIN}/api/projects/${p.id}/boards/${b.id}/entities`, { headers: { cookie: session } })).json() as any).entities;
+    expect(ents.find((e: any) => e.id === lk.id).data).toMatchObject({ a: { ref: 'pB', pt: [100, 0] }, b: { ref: 'pC', pt: [200, 0] }, net: tr.net, conf: '推定' });
+  });
+
+  it('トークンが無効・読み取り専用・範囲外なら、理由を出して 0 以外で終わる', async () => {
+    const base = String(await mf.ready).replace(/\/$/, '');
+    const session = await login();
+    const hdr = { cookie: session, origin: ORIGIN, 'content-type': 'application/json' };
+    const post = async (path: string, body: unknown) => (await mf.dispatchFetch(`${ORIGIN}/api${path}`, { method: 'POST', headers: hdr, body: JSON.stringify(body) })).json() as Promise<any>;
+    const p = await post('/projects', { name: 'RO' });
+    await post(`/projects/${p.id}/boards`, { name: 'B', layers: [{ id: 'L1', name: '表', side: 'top', color: '#f00' }] });
+    const ro = await post('/tokens', { name: 'ro', role: 'viewer', projects: null, days: 1 });
+
+    const bad = await run(base, 'pct_nope', ['projects']);
+    expect(bad.code).toBe(1);
+    expect(bad.err).toContain('401');
+    const w = await run(base, ro.token, ['note', 'RO', 'B', '--at', '1,2', '--text', 'x']);
+    expect(w.code).toBe(1);
+    expect(w.err).toContain('読み取り専用');
+    const u = await run(base, ro.token, ['trace', 'RO', 'B', '--layer', 'L9', '--pts', '0,0 1,1']);
+    expect(u.code).toBe(2);
+    expect(u.err).toContain('層が見つかりません');
+  });
+});

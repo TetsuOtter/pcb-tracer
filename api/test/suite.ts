@@ -323,4 +323,156 @@ export function defineApiSuite(makeStore: () => TableStore | Promise<TableStore>
       expect((await h.call(mallory, 'GET', `${base}/photos/ph1/url`)).status).toBe(404);
     });
   });
+
+  describe('API トークン（AI・CLI）', () => {
+    const tok = async (h: Awaited<ReturnType<typeof harness>>, body: Record<string, unknown>) => {
+      const r = await h.call(alice, 'POST', '/tokens', { name: 'claude', role: 'editor', projects: null, days: 30, ...body });
+      expect(r.status).toBe(201);
+      return r.body as { id: string; token: string };
+    };
+    const bearer = (t: string, extra: Record<string, string> = {}) => ({ headers: { authorization: `Bearer ${t}`, cookie: '', ...extra } });
+    const note = { at: [10, 20], text: 'ここを確認して', author: 'claude', offset: null, ref: null, layer: null, resolved: false, color: null };
+
+    it('画面で作ったトークンで、cookie 無しに読み書きでき、別サイト扱いの要求でも通る（CSRF は cookie だけの問題）', async () => {
+      const h = await harness();
+      const { p, base } = await setupProject(h);
+      const t = await tok(h, {});
+      expect(t.token).toMatch(/^pct_/);
+      expect((await h.call(null, 'GET', '/me', undefined, bearer(t.token))).body).toMatchObject({ githubId: alice.githubId, login: 'alice' });
+      expect((await h.call(null, 'GET', '/projects', undefined, bearer(t.token))).body.map((x: { id: string }) => x.id)).toEqual([p]);
+      const w = await h.call(null, 'POST', `${base}/changes`, { upserts: [{ id: 'n1', kind: 'note', data: note }], deletes: [] }, bearer(t.token, { 'sec-fetch-site': 'cross-site' }));
+      expect(w.status).toBe(200);
+      const got = (await h.call(bob, 'GET', `${base}/entities`)).body.entities;
+      expect(got).toEqual([expect.objectContaining({ id: 'n1', kind: 'note', data: note, updatedBy: alice.githubId })]);
+    });
+
+    it('トークンの文字列はどこにも残らず、一覧にも出ない', async () => {
+      const h = await harness();
+      const t = await tok(h, { name: 'cli' });
+      const list = (await h.call(alice, 'GET', '/tokens')).body;
+      expect(list).toEqual([expect.objectContaining({ id: t.id, name: 'cli', role: 'editor', projects: null })]);
+      expect(JSON.stringify(list)).not.toContain(t.token);
+      const users = await h.deps.tables.table('users').list(String(alice.githubId));
+      expect(JSON.stringify(users)).not.toContain(t.token);
+      expect(await h.deps.tables.table('sessions').get(t.token, 'api')).toBeNull();
+    });
+
+    it('読み取り専用のトークンは書けない', async () => {
+      const h = await harness();
+      const { base } = await setupProject(h);
+      const t = await tok(h, { role: 'viewer' });
+      expect((await h.call(null, 'GET', `${base}/entities`, undefined, bearer(t.token))).status).toBe(200);
+      expect((await h.call(null, 'POST', `${base}/changes`, { upserts: [{ id: 'n1', kind: 'note', data: note }], deletes: [] }, bearer(t.token))).status).toBe(403);
+    });
+
+    it('トークンの権限はプロジェクトでの自分の権限を超えない', async () => {
+      const h = await harness();
+      const { base } = await setupProject(h);
+      const r = await h.call(carol, 'POST', '/tokens', { name: 'x', role: 'editor', projects: null, days: 1 });
+      expect((await h.call(null, 'POST', `${base}/changes`, { upserts: [{ id: 'n1', kind: 'note', data: note }], deletes: [] }, bearer(r.body.token))).status).toBe(403);
+    });
+
+    it('プロジェクトを決めたトークンは、ほかのプロジェクトを見られず、一覧にも出さず、新しいプロジェクトも作れない', async () => {
+      const h = await harness();
+      const { p } = await setupProject(h);
+      const other = (await h.call(alice, 'POST', '/projects', { name: '別' })).body.id;
+      const t = await tok(h, { projects: [p] });
+      expect((await h.call(null, 'GET', '/projects', undefined, bearer(t.token))).body.map((x: { id: string }) => x.id)).toEqual([p]);
+      expect((await h.call(null, 'GET', `/projects/${p}`, undefined, bearer(t.token))).status).toBe(200);
+      expect((await h.call(null, 'GET', `/projects/${other}`, undefined, bearer(t.token))).status).toBe(404);
+      expect((await h.call(null, 'POST', '/projects', { name: 'x' }, bearer(t.token))).status).toBe(403);
+    });
+
+    it('トークンではトークンの発行・メンバーの招待・プロジェクトや基板の削除はできない', async () => {
+      const h = await harness();
+      const { p, base } = await setupProject(h);
+      const t = await tok(h, {});
+      const b = bearer(t.token);
+      expect((await h.call(null, 'POST', '/tokens', { name: 'y', role: 'editor', projects: null, days: 1 }, b)).status).toBe(403);
+      expect((await h.call(null, 'GET', '/tokens', undefined, b)).status).toBe(403);
+      expect((await h.call(null, 'DELETE', `/tokens/${t.id}`, undefined, b)).status).toBe(403);
+      expect((await h.call(null, 'POST', `/projects/${p}/members`, { login: 'mallory', role: 'owner' }, b)).status).toBe(403);
+      expect((await h.call(null, 'PATCH', `/projects/${p}/members/${bob.githubId}`, { role: 'owner' }, b)).status).toBe(403);
+      expect((await h.call(null, 'DELETE', base, undefined, b)).status).toBe(403);
+      expect((await h.call(null, 'DELETE', `/projects/${p}`, undefined, b)).status).toBe(403);
+      expect((await h.call(alice, 'GET', `/projects/${p}`)).body.boards).toHaveLength(1);
+    });
+
+    it('取り消した・期限が切れた・知らないトークンは 401', async () => {
+      const h = await harness();
+      const t1 = await tok(h, { days: 1 });
+      const t2 = await tok(h, { days: 30 });
+      expect((await h.call(alice, 'DELETE', `/tokens/${t2.id}`)).status).toBe(204);
+      expect((await h.call(null, 'GET', '/me', undefined, bearer(t2.token))).status).toBe(401);
+      expect((await h.call(null, 'GET', '/me', undefined, bearer(t1.token))).status).toBe(200);
+      h.advance(24 * 60 * 60 * 1000 + 1);
+      expect((await h.call(null, 'GET', '/me', undefined, bearer(t1.token))).status).toBe(401);
+      expect((await h.call(null, 'GET', '/me', undefined, bearer('pct_forged'))).status).toBe(401);
+      expect((await h.call(null, 'GET', '/me', undefined, { headers: { authorization: 'Basic abc', cookie: '' } })).status).toBe(401);
+    });
+
+    it('ほかの人のトークンは取り消せず、作るときの値は検査する', async () => {
+      const h = await harness();
+      const t = await tok(h, {});
+      expect((await h.call(bob, 'DELETE', `/tokens/${t.id}`)).status).toBe(404);
+      for (const bad of [{ name: '' }, { role: 'owner' }, { days: 0 }, { days: 366 }, { projects: [] }, { projects: ['a b'] }])
+        expect((await h.call(alice, 'POST', '/tokens', { name: 'x', role: 'editor', projects: null, days: 1, ...bad })).status).toBe(400);
+    });
+
+    it('吹き出しメモの形を検査する', async () => {
+      const h = await harness();
+      const { base } = await setupProject(h);
+      const send = (data: unknown) => h.call(bob, 'POST', `${base}/changes`, { upserts: [{ id: 'n1', kind: 'note', data }], deletes: [] });
+      expect((await send({ ...note, at: [1] })).status).toBe(400);
+      expect((await send({ ...note, text: 'x'.repeat(4001) })).status).toBe(400);
+      expect((await send(note)).status).toBe(200);
+    });
+  });
+
+  describe('CLI のブラウザ承認ログイン', () => {
+    const noCookie = { headers: { cookie: '', 'sec-fetch-site': '' } };
+    const start = async (h: Awaited<ReturnType<typeof harness>>) => {
+      const r = await h.call(null, 'POST', '/cli/start', { name: 'Claude Code（Mac）' }, noCookie);
+      expect(r.status).toBe(200);
+      return r.body as { deviceCode: string; userCode: string; verifyUrl: string };
+    };
+    const poll = (h: Awaited<ReturnType<typeof harness>>, deviceCode: string) => h.call(null, 'POST', '/cli/poll', { deviceCode }, noCookie);
+
+    it('承認されるまで待ち、承認した人・内容のトークンを 1 度だけ受け取れる', async () => {
+      const h = await harness();
+      const { p } = await setupProject(h);
+      const s = await start(h);
+      expect(s.userCode).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+      expect(s.verifyUrl).toBe(`${ORIGIN}/#/ai/approve?code=${s.userCode}`);
+      expect((await poll(h, s.deviceCode)).body).toEqual({ status: 'pending' });
+      // 小文字・ハイフン無しで打っても同じコード
+      expect((await h.call(alice, 'GET', `/cli/requests/${s.userCode.replace('-', '').toLowerCase()}`)).body).toMatchObject({ userCode: s.userCode, name: 'Claude Code（Mac）' });
+      expect((await h.call(alice, 'POST', '/cli/approve', { userCode: s.userCode, role: 'viewer', projects: [p], days: 7 })).status).toBe(204);
+      const r = (await poll(h, s.deviceCode)).body;
+      expect(r).toMatchObject({ status: 'ok', name: 'Claude Code（Mac）', role: 'viewer', projects: [p] });
+      expect((await h.call(null, 'GET', '/me', undefined, { headers: { authorization: `Bearer ${r.token}`, cookie: '' } })).body).toMatchObject({ login: 'alice' });
+      expect((await poll(h, s.deviceCode)).status).toBe(410);
+      expect((await h.call(alice, 'POST', '/cli/approve', { userCode: s.userCode, role: 'viewer', projects: null, days: 7 })).status).toBe(404);
+    });
+
+    it('拒否したら denied を受け取り、トークンは作られない', async () => {
+      const h = await harness();
+      const s = await start(h);
+      expect((await h.call(alice, 'POST', '/cli/deny', { userCode: s.userCode })).status).toBe(204);
+      expect((await poll(h, s.deviceCode)).body).toEqual({ status: 'denied' });
+      expect((await h.call(alice, 'GET', '/tokens')).body).toEqual([]);
+    });
+
+    it('10 分で切れ、ログインしていない人・API トークンでは承認できない', async () => {
+      const h = await harness();
+      const s = await start(h);
+      expect((await h.call(null, 'POST', '/cli/approve', { userCode: s.userCode, role: 'editor', projects: null, days: 1 }, { headers: { cookie: '' } })).status).toBe(401);
+      const t = (await h.call(alice, 'POST', '/tokens', { name: 'x', role: 'editor', projects: null, days: 1 })).body.token;
+      expect((await h.call(null, 'POST', '/cli/approve', { userCode: s.userCode, role: 'editor', projects: null, days: 1 }, { headers: { authorization: `Bearer ${t}`, cookie: '' } })).status).toBe(403);
+      h.advance(10 * 60 * 1000 + 1);
+      expect((await h.call(alice, 'GET', `/cli/requests/${s.userCode}`)).status).toBe(404);
+      expect((await poll(h, s.deviceCode)).status).toBe(410);
+      expect((await poll(h, 'pcd_forged')).status).toBe(410);
+    });
+  });
 }

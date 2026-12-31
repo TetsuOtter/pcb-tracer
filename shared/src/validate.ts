@@ -1,7 +1,7 @@
 import { CONFIDENCES, type EntityKind, type Layer } from './model';
 import { LIMITS } from './api';
 
-const KINDS: EntityKind[] = ['net', 'photo', 'trace', 'via', 'pad', 'link', 'component'];
+const KINDS: EntityKind[] = ['net', 'photo', 'trace', 'via', 'pad', 'link', 'component', 'note'];
 
 export function isEntityKind(k: unknown): k is EntityKind {
   return typeof k === 'string' && (KINDS as string[]).includes(k);
@@ -53,6 +53,10 @@ export function validateEntityData(kind: EntityKind, data: unknown): string | nu
     }
     case 'component':
       if (typeof d.ref !== 'string' || !d.footprint || !d.place) return 'component の形式が不正です';
+      return null;
+    case 'note':
+      if (!isPt(d.at) || typeof d.text !== 'string' || typeof d.author !== 'string') return 'note の形式が不正です';
+      if (d.text.length > LIMITS.noteText) return `メモは ${LIMITS.noteText} 文字までです`;
       return null;
   }
 }
