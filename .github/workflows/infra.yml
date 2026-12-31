@@ -66,6 +66,28 @@ jobs:
           else
             code=1
           fi
+          # 状態のバケットに入れないときは、原因を絞るための情報を足す（HEAD の 403 には理由が入らない）。
+          if [ "$stage" = init ] && [ "$code" = 1 ]; then
+            {
+              echo
+              echo '--- 診断: S3 互換 API（状態の鍵）'
+              if aws s3api list-objects-v2 --bucket pcb-tracer-tfstate --max-items 1 --region auto \
+                --endpoint-url "https://${TF_VAR_account_id}.r2.cloudflarestorage.com" > /dev/null 2> s3.err; then
+                echo 'list-objects-v2: 成功'
+              else
+                echo 'list-objects-v2: 失敗'; cat s3.err
+              fi
+              echo '--- 診断: Cloudflare API（plan 用トークン）で見た R2 のバケット'
+              printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" \
+                | curl -sS -H @- "https://api.cloudflare.com/client/v4/accounts/${TF_VAR_account_id}/r2/buckets" \
+                | jq -r 'if .success then "バケット: " + ([.result.buckets[] | "\(.name)(\(.jurisdiction // "default"), \(.location // "?"))"] | join(", ")) else "失敗: " + ([.errors[] | "\(.code) \(.message)"] | join("; ")) end' \
+                || echo 'Cloudflare API に問い合わせられなかった'
+            } >> plan.log 2>&1
+          fi
+          # PR のコメントはログと違って自動で伏せ字にならないので、アカウント ID と鍵の ID を伏せる。
+          for v in "$TF_VAR_account_id" "$AWS_ACCESS_KEY_ID"; do
+            [ -n "$v" ] && sed -i "s/$v/***/g" plan.log
+          done
           cat plan.log
           case "$code" in
             0) head='変更なし' ;;
