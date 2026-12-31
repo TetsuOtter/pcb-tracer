@@ -108,7 +108,7 @@ type BEnt = Pick<AnyEntity, 'id' | 'kind' | 'data'>;
  * 入っているプロジェクトを bundle の内容に合わせる（写真は送り直さない）。
  * - 基板は名前で、ネットは名前、部品は部品番号、ピンは「部品番号＋ピン番号」（部品の無いものは名前）、写真はファイル名で対応させる。
  *   対応したものは今の id のまま、bundle の内容で書き換える（色・タグ・太さと、空でないメモは今のまま）。
- * - 自動で作ったもの（auto の配線・結線）は、bundle に無くなったら消す。人が描いたものは消さない。
+ * - 自動で作ったもの（auto の配線・結線・ビア）は、bundle に無くなったら消す。人が描いたものは消さない。
  * - 写真は、同じ名前のものがあれば今のもの（位置合わせも）をそのまま使う。無い写真は、ファイルが選ばれていれば追加する。
  */
 export async function updateFromBundle(src: DataSource, pid: string, files: File[], progress: OnProgress, opts: { autoCrop: boolean } = { autoCrop: true }): Promise<UpdateReport> {
@@ -190,8 +190,8 @@ export async function updateFromBundle(src: DataSource, pid: string, files: File
       } else r.added++;
       upserts.push({ id, kind: e.kind, data } as unknown as BEnt);
     }
-    // bundle に無くなった自動のもの（配線・結線）を消す
-    const deletes = cur.filter((e) => !keep.has(e.id) && (e.kind === 'trace' || e.kind === 'link') && (e.data as { auto?: boolean }).auto === true).map((e) => e.id);
+    // bundle に無くなった自動のもの（配線・結線・ビア）を消す
+    const deletes = cur.filter((e) => !keep.has(e.id) && (e.kind === 'trace' || e.kind === 'link' || e.kind === 'via') && (e.data as { auto?: boolean }).auto === true).map((e) => e.id);
     r.deleted = deletes.length;
     done++;
 

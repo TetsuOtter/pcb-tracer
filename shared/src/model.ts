@@ -119,6 +119,8 @@ export interface ViaData {
   tag: string | null;
   label: string;
   note: string;
+  /** bundle（写真からの自動トレースなど）で作ったもの。更新取り込みで置き換える。 */
+  auto?: boolean;
 }
 
 export interface PadData {

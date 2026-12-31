@@ -24,6 +24,8 @@ async function seed() {
     { id: 'pOld2', kind: 'pad', data: pad('cOld', '2', 10, 'nOld1') },
     { id: 'pTP', kind: 'pad', data: pad(null, null, 20, null, 'TP1') },
     { id: 'lAuto', kind: 'link', data: { a: end('pOld1'), b: end('pOld2'), net: 'nOld1', conf: '推定', note: '', auto: true } },
+    { id: 'vAuto', kind: 'via', data: { x: 3, y: 3, r: null, fromLayer: null, toLayer: null, net: 'nOld1', tag: null, label: '', note: '', auto: true } },
+    { id: 'vHand', kind: 'via', data: { x: 4, y: 4, r: null, fromLayer: null, toLayer: null, net: 'nOld1', tag: null, label: '', note: '' } },
     { id: 'tHand', kind: 'trace', data: { layer: 'L1', pts: [[0, 0], [5, 5]], net: 'nOld1', note: '手で描いた' } },
   ];
   await src.changes(p.id, b.id, { upserts: ents as never, deletes: [] });
@@ -72,8 +74,11 @@ describe('bundle で更新（JSON だけ）', () => {
     expect(got.has('lAuto')).toBe(false);
     expect(got.get('t_auto')!.data).toMatchObject({ net: 'nOld1', auto: true });
     expect(got.get('tHand')!.data).toMatchObject({ note: '手で描いた' });
+    // 自動のビアは消え、手で置いたビアは残る
+    expect(got.has('vAuto')).toBe(false);
+    expect(got.has('vHand')).toBe(true);
 
-    expect(rep.boards[0]).toMatchObject({ name: 'CONT', created: false, deleted: 1, photosKept: 1, photosAdded: 0, photosSkipped: [] });
+    expect(rep.boards[0]).toMatchObject({ name: 'CONT', created: false, deleted: 2, photosKept: 1, photosAdded: 0, photosSkipped: [] });
     expect(steps.at(-1)).toBeGreaterThan(0);
   });
 
