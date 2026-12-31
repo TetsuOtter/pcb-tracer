@@ -24,7 +24,7 @@ export interface Env {
 /** 開発用の固定鍵。DEV_AUTH が効く（localhost の）ときだけ使い、本番で SIGNING_KEY が無ければ 500 にする。 */
 const DEV_SIGNING_KEY = 'dev-only-signing-key-not-secret';
 
-export function makeDeps(env: Env, url: URL, signingKey: string, fetchImpl: typeof fetch = fetch): Deps {
+export function makeDeps(env: Env, url: URL, signingKey: string, fetchImpl: typeof fetch = globalFetch): Deps {
   return {
     tables: new D1TableStore(env.DB),
     blobs: new R2PhotoBlobs(env.PHOTOS, signingKey),
@@ -50,7 +50,13 @@ async function toApiRequest(request: Request, url: URL, params: Record<string, s
   return { method: request.method, url, params, query: url.searchParams, headers: request.headers, body };
 }
 
-export async function handle(request: Request, env: Env, fetchImpl: typeof fetch = fetch): Promise<Response> {
+/**
+ * 組み込みの fetch を包んだもの。workerd では fetch を別のオブジェクトのメソッドとして呼ぶ（cfg.fetch(...)、
+ * this.fetchImpl(...)）と Illegal invocation になるので、渡す先ではこちらを使う。
+ */
+const globalFetch: typeof fetch = (input, init) => fetch(input, init);
+
+export async function handle(request: Request, env: Env, fetchImpl: typeof fetch = globalFetch): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const isApi = path === '/api' || path.startsWith('/api/');
