@@ -67,8 +67,8 @@ flowchart LR
 
 | environment | Cloudflare の API トークン | Terraform の状態（R2） | ほか |
 |---|---|---|---|
-| `infra-plan` | 読み取り専用 | 読み取り専用（同じトークンから計算） | — |
-| `infra-apply` | D1・R2 の書き込み | 読み書き（同じトークンから計算） | — |
+| `infra-plan` | 読み取り専用 | 読み取り専用（R2 のトークン） | — |
+| `infra-apply` | D1・R2 の書き込み | 読み書き（R2 のトークン） | — |
 | `production` | Worker のデプロイ・D1 の migration | — | Worker の秘密の値 |
 
 ### 1. GitHub OAuth App を作る
@@ -88,7 +88,11 @@ workers.dev のサブドメインが分からないうちは仮の値で作り�
 
 1. R2 を初めて使うときは有効にする（支払い方法の登録が要る。無料枠の中なら請求はない）
 2. R2 → Create bucket で `pcb-tracer-tfstate` を作る（Location は Asia-Pacific）。Terraform の状態を置くだけのバケットで、Terraform 自身は管理しない
-R2 用の API トークンは別に作らない。Terraform の状態の鍵（S3 互換 API の Access Key ID と Secret Access Key）は、手順 3 の plan 用・apply 用のトークンから `scripts/set-secrets.sh` が計算して入れる（Access Key ID はトークンの ID、Secret Access Key はトークンの値の SHA-256。[R2 の資料](https://developers.cloudflare.com/r2/api/tokens/)の「Get S3 API credentials from an API token」）。
+3. R2 → Overview → Account Details の API Tokens の Manage → Create Account API token で、対象を `pcb-tracer-tfstate` だけにしたトークンを 2 つ作り、それぞれ Access Key ID と Secret Access Key を控える（Token value は使わない）
+   - plan 用：権限「Object Read only」（plan はロックを取らない）
+   - apply 用：権限「Object Read & Write」
+
+Cloudflare の API トークン（手順 3）から S3 互換の鍵を計算する方法（ID と値の SHA-256）は、ダッシュボードで作ったトークンで試したところ 403 になったので使わない（資料の説明は API で作ったトークンについてのもの）。
 
 ### 3. Cloudflare の API トークンを作る（ダッシュボード）
 
@@ -118,6 +122,7 @@ scripts/set-secrets.sh            # 足りないものだけ、作る操作（�
 scripts/set-secrets.sh --check    # 何が入っているかの一覧（値は表示しない）
 scripts/set-secrets.sh --guide    # 全部の作り方を出すだけ
 scripts/set-secrets.sh --all      # 入れ済みのものも聞き直す（鍵の入れ替え。空のまま Enter で飛ばす）
+scripts/set-secrets.sh --step r2_read,r2_rw   # 指定した手順だけ聞き直す
 ```
 
 一覧は次の通り。
@@ -126,8 +131,8 @@ scripts/set-secrets.sh --all      # 入れ済みのものも聞き直す（鍵�
 |---|---|---|---|
 | `CLOUDFLARE_API_TOKEN` | plan 用 | apply 用 | デプロイ用 |
 | `CLOUDFLARE_ACCOUNT_ID` | アカウント ID | アカウント ID | アカウント ID |
-| `TFSTATE_R2_ACCESS_KEY_ID` | plan 用トークンの ID（自動） | apply 用トークンの ID（自動） | — |
-| `TFSTATE_R2_SECRET_ACCESS_KEY` | plan 用トークンの SHA-256（自動） | apply 用トークンの SHA-256（自動） | — |
+| `TFSTATE_R2_ACCESS_KEY_ID` | 手順 2 の plan 用 | 手順 2 の apply 用 | — |
+| `TFSTATE_R2_SECRET_ACCESS_KEY` | 手順 2 の plan 用 | 手順 2 の apply 用 | — |
 | `OAUTH_GITHUB_CLIENT_ID` | — | — | 手順 1 の Client ID |
 | `OAUTH_GITHUB_CLIENT_SECRET` | — | — | 手順 1 の client secret |
 | `SIGNING_KEY` | — | — | `openssl rand -base64 32`（入れ済み） |

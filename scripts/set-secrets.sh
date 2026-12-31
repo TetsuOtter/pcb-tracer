@@ -8,6 +8,7 @@
 #   scripts/set-secrets.sh --all      入れ済みのものも聞き直す（鍵の入れ替え。空のまま Enter で飛ばす）
 #   scripts/set-secrets.sh --check    何が入っているかの一覧（値は GitHub からも読めない）
 #   scripts/set-secrets.sh --guide    全部の作り方を出す（何も入れない）
+#   scripts/set-secrets.sh --step r2_read,r2_rw   指定した手順だけ聞き直す（手順の名前は --check に出る）
 #
 # 対話が要るので、自分の端末で実行する。
 set -euo pipefail
@@ -19,10 +20,9 @@ ENVS=(infra-plan infra-apply production)
 # STEPS: 手順の ID（この順に進む）
 # title_<ID>: 何を作るか / guide_<ID>: 作り方（? か --guide のときだけ出す）
 # fields_<ID>: その操作で出る値。1 行に「聞き方|入れ先（environment/名前 を空白区切り）|確かめ方」
-#   確かめ方が s3id / s3secret の行は聞かずに、直前のトークンから計算する（R2 の S3 互換 API の鍵）:
-#   Access Key ID = トークンの ID（Cloudflare の verify API で引く）、Secret Access Key = トークンの値の SHA-256
-#   （https://developers.cloudflare.com/r2/api/tokens/ の「Get S3 API credentials from an API token」）。
-STEPS=(account cf_plan cf_apply cf_deploy oauth signing invite)
+# Terraform の状態（R2）の鍵は、Cloudflare の API トークンからは計算しない（資料にある計算は API で作った
+# トークンの話で、ダッシュボードで作ったトークンで試したところ 403 になった）。R2 の画面で別にトークンを作る。
+STEPS=(account cf_plan r2_read cf_apply r2_rw cf_deploy oauth signing invite)
 OPTIONAL=invite
 
 title_account='Cloudflare のアカウント ID'
@@ -33,24 +33,33 @@ CF_HOW='Manage account → Settings → Access management → Account API tokens
   → Permission policies で Start from scratch。範囲はすべて Entire Account。
   Client IP address filtering は付けない（GitHub Actions の IP は毎回変わる）。
   Review token → Create token。値は一度しか出ない。'
-TF_HOW='このトークンから Terraform の状態（R2 のバケット pcb-tracer-tfstate）の鍵も計算して入れる。
-  前提: R2 を有効にし、バケット pcb-tracer-tfstate（Location: Asia-Pacific）を作ってある。'
 title_cf_plan='Cloudflare API トークン（plan 用・読み取り専用）'
 guide_cf_plan="$CF_HOW
   名前の例: pcb-tracer-plan
-  権限: D1 Read / Workers R2 Storage Read / Account Settings Read
-  $TF_HOW"
-fields_cf_plan='トークンの値|infra-plan/CLOUDFLARE_API_TOKEN|cftoken
-R2 Access Key ID（自動計算）|infra-plan/TFSTATE_R2_ACCESS_KEY_ID|s3id
-R2 Secret Access Key（自動計算）|infra-plan/TFSTATE_R2_SECRET_ACCESS_KEY|s3secret'
+  権限: D1 Read / Workers R2 Storage Read / Account Settings Read"
+fields_cf_plan='トークンの値|infra-plan/CLOUDFLARE_API_TOKEN|cftoken'
 title_cf_apply='Cloudflare API トークン（apply 用・D1 と R2 の書き込み）'
 guide_cf_apply="$CF_HOW
   名前の例: pcb-tracer-apply
-  権限: D1 Edit / Workers R2 Storage Edit / Account Settings Read
-  $TF_HOW"
-fields_cf_apply='トークンの値|infra-apply/CLOUDFLARE_API_TOKEN|cftoken
-R2 Access Key ID（自動計算）|infra-apply/TFSTATE_R2_ACCESS_KEY_ID|s3id
-R2 Secret Access Key（自動計算）|infra-apply/TFSTATE_R2_SECRET_ACCESS_KEY|s3secret'
+  権限: D1 Edit / Workers R2 Storage Edit / Account Settings Read"
+fields_cf_apply='トークンの値|infra-apply/CLOUDFLARE_API_TOKEN|cftoken'
+R2_HOW='前提: R2 を有効にし、バケット pcb-tracer-tfstate（Location: Asia-Pacific）を作ってある。
+  R2 の画面 → Overview → Account Details の API Tokens の Manage → Create Account API token
+  範囲は pcb-tracer-tfstate だけにする（Admin Read & Write / Admin Read only は選ばない）。
+  作成後に出る Access Key ID と Secret Access Key を使う（Token value は使わない）。Secret は一度しか出ない。'
+title_r2_read='R2 API トークン（Terraform の状態・plan 用）'
+guide_r2_read="$R2_HOW
+  名前の例: pcb-tracer-tfstate-read
+  権限: Object Read only"
+fields_r2_read='Access Key ID|infra-plan/TFSTATE_R2_ACCESS_KEY_ID|hex32
+Secret Access Key|infra-plan/TFSTATE_R2_SECRET_ACCESS_KEY|hex64'
+title_r2_rw='R2 API トークン（Terraform の状態・apply 用）'
+guide_r2_rw="$R2_HOW
+  名前の例: pcb-tracer-tfstate-rw
+  権限: Object Read & Write"
+fields_r2_rw='Access Key ID|infra-apply/TFSTATE_R2_ACCESS_KEY_ID|hex32
+Secret Access Key|infra-apply/TFSTATE_R2_SECRET_ACCESS_KEY|hex64'
+
 title_cf_deploy='Cloudflare API トークン（デプロイ用）'
 guide_cf_deploy="$CF_HOW
   名前の例: pcb-tracer-deploy
@@ -82,13 +91,20 @@ fields_invite='トークンの値|production/INVITE_GITHUB_TOKEN|'
 
 # ---- 共通 -------------------------------------------------------------------
 mode=missing
+only=''
 case "${1:-}" in
   '') ;;
+  --step)
+    only=",${2:?--step の後に手順の名前（カンマ区切り）},"
+    mode=all
+    for x in ${2//,/ }; do
+      case " ${STEPS[*]} " in *" $x "*) ;; *) echo "手順 $x は無い（${STEPS[*]}）" >&2; exit 2 ;; esac
+    done ;;
   --all) mode=all ;;
   --check) mode=check ;;
   --guide) mode=guide ;;
-  -h|--help) sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-  *) echo "使い方: $0 [--all|--check|--guide|--help]" >&2; exit 2 ;;
+  -h|--help) sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "使い方: $0 [--all|--check|--guide|--step 名前,…|--help]" >&2; exit 2 ;;
 esac
 
 get() { eval "printf '%s' \"\${$1_$2}\""; } # get title account → $title_account
@@ -129,34 +145,11 @@ state() {
 ok_format() { # 確かめ方 値 → 0 ならよい
   case "$1" in
     hex32) [[ "$2" =~ ^[0-9a-f]{32}$ ]] ;;
+    hex64) [[ "$2" =~ ^[0-9a-f]{64}$ ]] ;;
     cftoken) [[ ${#2} -ge 30 && "$2" =~ ^[A-Za-z0-9_-]+$ ]] ;;
     clientid) [[ "$2" =~ ^(Iv1\.|Ov2)[0-9A-Za-z]+$ || "$2" =~ ^[0-9a-f]{20}$ ]] ;;
     *) return 0 ;;
   esac
-}
-
-# トークンの ID を Cloudflare の verify API で引く（アカウント側のトークン → だめならユーザー側）。
-# トークンはヘッダーとして標準入力から curl に渡す（コマンドラインに出さない）。
-ACCOUNT_ID=''
-token_id() { # トークン → 標準出力に ID
-  local url out id
-  for url in "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/tokens/verify" "https://api.cloudflare.com/client/v4/user/tokens/verify"; do
-    out=$(printf 'Authorization: Bearer %s\n' "$1" | curl -sS -H @- "$url" 2>/dev/null) || continue
-    id=$(printf '%s' "$out" | python3 -c 'import json,sys
-r=json.load(sys.stdin)
-ok=r.get("success") and (r.get("result") or {}).get("status")=="active"
-print(r["result"]["id"] if ok else "")' 2>/dev/null) || id=''
-    if [ -n "$id" ]; then printf '%s' "$id"; return 0; fi
-  done
-  return 1
-}
-need_account_id() {
-  [ -n "$ACCOUNT_ID" ] && return 0
-  while :; do
-    IFS= read -r -p "  （トークンの ID を引くのに使う）アカウント ID: " ACCOUNT_ID </dev/tty
-    [[ "$ACCOUNT_ID" =~ ^[0-9a-f]{32}$ ]] && return 0
-    echo "    32 桁の 16 進で。"
-  done
 }
 
 # ---- --check ----------------------------------------------------------------
@@ -170,7 +163,7 @@ if [ "$mode" = check ]; then
       part) mark='★ 一部だけ'; missing=1 ;;
       none) if [ "$s" = "$OPTIONAL" ]; then mark='（任意）'; else mark='★ まだ'; missing=1; fi ;;
     esac
-    printf '  %-10s %s\n' "$mark" "$(get title "$s")"
+    printf '  %-10s %s（%s）\n' "$mark" "$(get title "$s")" "$s"
     while IFS='|' read -r label dests check; do
       for d in $dests; do
         if has "$d"; then m='✓'; else m='·'; fi
@@ -190,6 +183,7 @@ n=0
 for s in "${STEPS[@]}"; do
   n=$((n + 1))
   title=$(get title "$s")
+  if [ -n "$only" ] && [[ "$only" != *",$s,"* ]]; then continue; fi
   if [ "$mode" != all ] && [ "$(state "$s")" = "done" ]; then
     printf '\n[%d/%d] %s … 入れ済み\n' "$n" "${#STEPS[@]}" "$title"
     continue
@@ -203,19 +197,7 @@ for s in "${STEPS[@]}"; do
   # その操作の値をすべて聞いてから入れる（途中で飛ばしたら、この手順は何も入れない）
   vals=()
   skipped=0
-  token=''
   while IFS='|' read -r label dests check; do
-    case "$check" in
-      s3id)
-        need_account_id
-        if ! v=$(token_id "$token"); then
-          echo "    トークンの ID を引けなかった（値の間違い・失効・ネットワーク）。この手順は飛ばす。"
-          skipped=1; break
-        fi
-        vals+=("$v"); continue ;;
-      s3secret)
-        vals+=("$(printf '%s' "$token" | shasum -a 256 | cut -d' ' -f1)"); continue ;;
-    esac
     while :; do
       IFS= read -r -s -p "  $label: " v </dev/tty
       echo
@@ -235,11 +217,9 @@ for s in "${STEPS[@]}"; do
       break
     done
     [ $skipped = 1 ] && break
-    [ "$check" = cftoken ] && token=$v
     vals+=("$v")
   done <<< "$(get fields "$s")"
   if [ $skipped = 1 ]; then echo "    飛ばした（この手順は何も入れていない）"; continue; fi
-  if [ "$s" = account ]; then ACCOUNT_ID=${vals[0]}; fi
 
   i=0
   while IFS='|' read -r label dests check; do
@@ -250,7 +230,7 @@ for s in "${STEPS[@]}"; do
     i=$((i + 1))
   done <<< "$(get fields "$s")"
 done
-unset v vals token
+unset v vals
 
 load
 missing=0

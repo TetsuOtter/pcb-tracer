@@ -43,24 +43,32 @@ jobs:
         with:
           terraform_version: '1.17.3'
           terraform_wrapper: false
-      - run: terraform fmt -check -recursive
-      - run: >-
-          terraform init -input=false
-          -backend-config="bucket=pcb-tracer-tfstate"
-          -backend-config="endpoints={s3=\"https://${TF_VAR_account_id}.r2.cloudflarestorage.com\"}"
-      - run: terraform validate
+      # fmt → init → validate → plan を順に行い、どこで失敗しても結果を PR にコメントする。
       # 状態の鍵は読み取り専用なのでロックは取らない。
       - id: plan
         run: |
-          set +e
-          terraform plan -input=false -lock=false -no-color -detailed-exitcode -out=tfplan > plan.log 2>&1
-          code=$?
-          set -e
+          code=0
+          stage=''
+          run() { stage=$1; shift; "$@" >> plan.log 2>&1 || return 1; }
+          : > plan.log
+          if run 'fmt' terraform fmt -check -recursive -no-color &&
+             run 'init' terraform init -input=false -no-color \
+               -backend-config="bucket=pcb-tracer-tfstate" \
+               -backend-config="endpoints={s3=\"https://${TF_VAR_account_id}.r2.cloudflarestorage.com\"}" &&
+             run 'validate' terraform validate -no-color; then
+            stage='plan'
+            set +e
+            terraform plan -input=false -lock=false -no-color -detailed-exitcode -out=tfplan >> plan.log 2>&1
+            code=$?
+            set -e
+          else
+            code=1
+          fi
           cat plan.log
           case "$code" in
             0) head='変更なし' ;;
             2) head='変更あり（マージ後、Deploy の infra-apply を承認すると適用される）' ;;
-            *) head='plan が失敗した' ;;
+            *) head="失敗（terraform ${stage}）" ;;
           esac
           {
             echo '<!-- pcb-tracer-infra-plan -->'
