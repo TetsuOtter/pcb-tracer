@@ -37,6 +37,8 @@ export class Engine {
   activeLayer = '';
   hiddenLayers = new Set<string>();
   dimOtherLayers = true;
+  /** 配線・結線の太さの倍率（画面全体・一時的。保存しない）。 */
+  lineScale = 1;
   sel: string | null = null;
   selNet: string | null = null;
   hover: { net: string | null; id: string | null } = { net: null, id: null };
@@ -298,7 +300,7 @@ export class Engine {
       const on = this.isHl(t, hl);
       c.globalAlpha = alphaFor(t, t.data.layer);
       c.strokeStyle = this.netColor(t.data.net);
-      c.lineWidth = (on ? 4 : 2.6) * k;
+      c.lineWidth = (on ? 4 : 2.6) * k * this.lineScale * (t.data.weight ?? 1);
       c.setLineDash(side === 'bottom' ? [10 * k, 6 * k] : side === 'inner' ? [2 * k, 5 * k] : []);
       c.beginPath();
       t.data.pts.forEach((p, i) => (i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])));
@@ -316,7 +318,7 @@ export class Engine {
       const on = this.isHl(e, hl);
       c.globalAlpha = alphaFor(e, null);
       c.strokeStyle = this.netColor(e.data.net);
-      c.lineWidth = (on ? 2.6 : 1.6) * k;
+      c.lineWidth = (on ? 2.6 : 1.6) * k * this.lineScale * (e.data.weight ?? 1);
       c.setLineDash(e.data.conf === '実測' ? [1.5 * k, 4 * k] : [7 * k, 4 * k, 1.5 * k, 4 * k]);
       c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
       c.setLineDash([]);

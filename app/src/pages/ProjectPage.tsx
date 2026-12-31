@@ -3,7 +3,8 @@ import type { BoardPreset, ProjectDetail, Role, UserInfo } from '@pcb-tracer/sha
 import { presetLayers } from '@pcb-tracer/shared';
 import type { DataSource } from '../data/source';
 import { go } from '../App';
-import { download, exportBundle } from '../data/bundle';
+import { download, exportBundle, updateFromBundle, type UpdateReport } from '../data/bundle';
+import { DropHint, ProgressBar, useFileDrop, type Progress } from './transfer';
 
 const ROLE_JA: Record<Role, string> = { owner: 'オーナー', editor: '編集', viewer: '閲覧' };
 const PRESETS: Array<[BoardPreset, string]> = [
@@ -22,7 +23,19 @@ export function ProjectPage({ src, user, pid, header }: { src: DataSource; user:
   const [inviteLogin, setInviteLogin] = useState('');
   const [inviteRole, setInviteRole] = useState<Exclude<Role, 'owner'>>('editor');
 
+  const [busy, setBusy] = useState<Progress | null>(null);
+  const [report, setReport] = useState<UpdateReport | null>(null);
   const load = () => src.getProject(pid).then(setP, (e) => setErr((e as Error).message));
+  async function onUpdate(files: File[]) {
+    if (!files.length || busy) return;
+    if (!files.some((f) => f.name.toLowerCase().endsWith('.json'))) { setErr('bundle の JSON ファイルがありません'); return; }
+    setErr(''); setReport(null);
+    try { setReport(await updateFromBundle(src, pid, files, setBusy)); await load(); }
+    catch (e) { setErr((e as Error).message); }
+    finally { setBusy(null); }
+  }
+  const canDrop = !!p && p.role !== 'viewer' && !busy;
+  const dragging = useFileDrop((f) => void onUpdate(f), canDrop);
   useEffect(() => { void load(); }, [pid]);
   const run = async (f: () => Promise<unknown>) => { setErr(''); try { await f(); await load(); } catch (e) { setErr((e as Error).message); } };
 
@@ -32,6 +45,7 @@ export function ProjectPage({ src, user, pid, header }: { src: DataSource; user:
   return (
     <div className="page">
       {header}
+      <DropHint show={dragging} text="ここに落とすと bundle で更新します（JSON だけでよい。新しい写真があれば一緒に）" />
       <div className="content">
         <div className="row-between">
           <h2>
@@ -39,11 +53,32 @@ export function ProjectPage({ src, user, pid, header }: { src: DataSource; user:
             {canEdit && <button className="btn small" onClick={() => { const n = prompt('プロジェクト名', p.name); if (n?.trim()) void run(() => src.renameProject(pid, n.trim())); }}>名前を変更</button>}
           </h2>
           <div className="hstack">
+            {canEdit && (
+              <label className="btn" title="bundle の JSON で中身を更新します（写真は送り直しません。新しい写真だけ、一緒に選べば追加します）">
+                bundle で更新…
+                <input type="file" multiple hidden accept=".json,image/*" onChange={(e) => { void onUpdate([...(e.target.files ?? [])]); e.target.value = ''; }} />
+              </label>
+            )}
             <button className="btn" onClick={() => void exportBundle(src, pid).then((b) => download(`${p.name}.bundle.json`, JSON.stringify(b, null, 1), 'application/json'))}>書き出し（JSON）</button>
             {isOwner && <button className="btn danger" onClick={() => { if (prompt(`削除するにはプロジェクト名「${p.name}」を入力してください`) === p.name) void src.deleteProject(pid).then(() => go('/'), (e) => setErr((e as Error).message)); }}>削除</button>}
           </div>
         </div>
         {err && <div className="error">{err}</div>}
+        <ProgressBar p={busy} />
+        {report && (
+          <div className="note">
+            <b>bundle で更新しました</b>
+            <ul className="small">
+              {report.boards.map((r) => (
+                <li key={r.name}>
+                  {r.name}{r.created ? '（新しい基板）' : ''}：追加 {r.added}・更新 {r.updated}・削除 {r.deleted}（自動のもの）・写真 そのまま {r.photosKept}／追加 {r.photosAdded}
+                  {r.photosSkipped.length > 0 && <span className="error">　ファイルが無く追加しなかった写真: {r.photosSkipped.join(', ')}</span>}
+                </li>
+              ))}
+            </ul>
+            <button className="btn small" onClick={() => setReport(null)}>閉じる</button>
+          </div>
+        )}
 
         <h3>基板</h3>
         <div className="cards">

@@ -102,6 +102,10 @@ export interface TraceData {
   pts: Pt[];
   net: string | null;
   note: string;
+  /** 表示の太さの倍率（1 = 標準。null・省略も標準）。 */
+  weight?: number | null;
+  /** bundle（写真からの自動トレースなど）で作ったもの。更新取り込みで置き換える。 */
+  auto?: boolean;
 }
 
 export interface ViaData {
@@ -148,8 +152,10 @@ export interface LinkData {
   net: string | null;
   conf: Confidence;
   note: string;
-  /** CSV 取り込みで自動生成したもの。 */
+  /** CSV・bundle の取り込みで自動生成したもの。更新取り込みで置き換える。 */
   auto: boolean;
+  /** 表示の太さの倍率（1 = 標準。null・省略も標準）。 */
+  weight?: number | null;
 }
 
 export type PackageKind = 'qfp' | 'sop' | 'dip' | 'sip' | 'header' | 'two' | 'custom';

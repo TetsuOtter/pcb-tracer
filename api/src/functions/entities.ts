@@ -34,6 +34,9 @@ export const changes: RouteDef = {
       const body = validateChanges(jsonBody(req));
       const rev = await applyChanges(deps, b, user.githubId, body);
       await touch(deps, p, b);
+      // 開いている端末に知らせる。届かなくても保存は済んでいる（端末は定期的にも取りに来る）。
+      const cid = req.headers.get('x-client-id') ?? '';
+      try { await deps.live?.notify(p, b, rev, cid); } catch (e) { console.warn('同時編集の知らせを送れませんでした', e); }
       return ok({ rev } satisfies ChangesResponse);
     },
   },

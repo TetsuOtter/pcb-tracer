@@ -18,7 +18,8 @@ export interface DataSource {
   updateBoard(projectId: string, boardId: string, patch: { name?: string; layers?: Layer[]; order?: number }): Promise<BoardMeta>;
   deleteBoard(projectId: string, boardId: string): Promise<void>;
   entities(projectId: string, boardId: string, since?: number): Promise<EntitiesResponse>;
-  changes(projectId: string, boardId: string, req: ChangesRequest): Promise<{ rev: number }>;
+  /** opts.clientId: 保存した画面の id。同時編集の知らせで、自分の保存を見分けるのに使う。 */
+  changes(projectId: string, boardId: string, req: ChangesRequest, opts?: { clientId?: string }): Promise<{ rev: number }>;
   uploadPhoto(projectId: string, boardId: string, photoId: string, blob: Blob): Promise<string>;
   photoUrl(projectId: string, boardId: string, photoId: string, blobKey: string): Promise<string>;
 }

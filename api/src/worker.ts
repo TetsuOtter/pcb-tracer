@@ -9,6 +9,9 @@ import { handleAuth, isDevAuth } from './lib/oauth';
 import { dispatch, matchRoute } from './lib/router';
 import { D1TableStore } from './lib/store/d1';
 import { routes } from './routes';
+import { BoardRoom, handleLive, LIVE_PATH, liveNotifier } from './live';
+
+export { BoardRoom };
 
 export interface Env {
   DB: D1Database;
@@ -19,6 +22,8 @@ export interface Env {
   GITHUB_TOKEN?: string;
   SIGNING_KEY?: string;
   DEV_AUTH?: string;
+  /** 基板ごとの部屋（同時編集の知らせ）。 */
+  ROOM?: DurableObjectNamespace;
 }
 
 /** 開発用の固定鍵。DEV_AUTH が効く（localhost の）ときだけ使い、本番で SIGNING_KEY が無ければ 500 にする。 */
@@ -32,6 +37,7 @@ export function makeDeps(env: Env, url: URL, signingKey: string, fetchImpl: type
     github: isDevAuth(env.DEV_AUTH, url) ? new FakeGithubResolver() : new HttpGithubResolver(env.GITHUB_TOKEN || undefined, fetchImpl),
     now: () => new Date(),
     newId: randomId,
+    live: env.ROOM ? liveNotifier(env.ROOM) : undefined,
   };
 }
 
@@ -88,6 +94,9 @@ export async function handle(request: Request, env: Env, fetchImpl: typeof fetch
           throw e;
         }
       });
+
+    const live = path.match(LIVE_PATH);
+    if (live) return await handleLive(request, url, live, deps, env.ROOM);
 
     const m = matchRoute(routes, path);
     if (!m) return jsonResponse(404, { error: '見つかりません' });

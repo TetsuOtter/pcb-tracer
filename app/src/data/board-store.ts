@@ -1,5 +1,7 @@
 import type { AnyEntity, EntityDataMap, EntityKind } from '@pcb-tracer/shared';
 import type { DataSource } from './source';
+import { newId } from './ids';
+import { LiveChannel, type Peer } from './live';
 
 export interface Ent<K extends EntityKind = EntityKind> {
   id: string;
@@ -15,7 +17,8 @@ export type SyncState = 'idle' | 'saving' | 'error' | 'offline';
 
 /**
  * 1 枚の基板の中身。画面はここを読み、変更は transact() で入れる。
- * 変更はすぐ画面に反映し、裏でまとめて保存する。他の人の変更はポーリングで取り込む（entity 単位の後勝ち）。
+ * 変更はすぐ画面に反映し、裏でまとめて保存する。他の端末・人の変更は、同時編集の知らせ（WebSocket）を受けたらすぐ、
+ * それとは別に定期的にも取り込む（entity 単位の後勝ち）。
  */
 export class BoardStore {
   private ents = new Map<string, AnyEnt>();
@@ -30,6 +33,15 @@ export class BoardStore {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   syncState: SyncState = 'idle';
   syncError = '';
+  /** この画面（タブ）の id。自分の保存の知らせを見分ける。 */
+  readonly clientId = newId('cl');
+  /** 同じ基板を開いている端末（自分を含む）。知らせにつながっていなければ空。 */
+  peers: Peer[] = [];
+  liveConnected = false;
+  private live: LiveChannel | null = null;
+  private pulling: Promise<void> | null = null;
+  private pullAgain = false;
+  private lastPull = 0;
   readonly: boolean;
   version = 0;
 
@@ -45,19 +57,43 @@ export class BoardStore {
     this.emit();
   }
 
+  /**
+   * 他の端末の変更の取り込みを始める。知らせ（WebSocket）につながっている間は、定期の取り込みを 30 秒に 1 回に減らす。
+   */
   startPolling(ms = 5000) {
     this.stopPolling();
     if (this.src.mode === 'local') return;
+    this.live = new LiveChannel(this.projectId, this.boardId, this.clientId, {
+      onRev: (rev, cid) => { if (cid !== this.clientId && rev > this.rev) void this.pull(); },
+      onPresence: (peers) => { this.peers = peers; this.emit(); },
+      onState: (c) => { this.liveConnected = c; if (c) void this.pull(); this.emit(); },
+    });
+    this.live.start();
     this.pollTimer = setInterval(() => {
-      if (document.visibilityState === 'visible') void this.pull();
+      if (document.visibilityState !== 'visible') return;
+      if (this.liveConnected && Date.now() - this.lastPull < 30_000) return;
+      void this.pull();
     }, ms);
   }
   stopPolling() {
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = null;
+    this.live?.stop();
+    this.live = null;
   }
 
-  async pull(): Promise<void> {
+  /** 取り込み中にまた呼ばれたら、終わってからもう一度だけ取りに行く。 */
+  pull(): Promise<void> {
+    if (this.pulling) { this.pullAgain = true; return this.pulling; }
+    this.pulling = this.pullOnce().finally(() => {
+      this.pulling = null;
+      if (this.pullAgain) { this.pullAgain = false; void this.pull(); }
+    });
+    return this.pulling;
+  }
+
+  private async pullOnce(): Promise<void> {
+    this.lastPull = Date.now();
     try {
       const r = await this.src.entities(this.projectId, this.boardId, this.rev);
       let changed = false;
@@ -187,7 +223,7 @@ export class BoardStore {
         const r = await this.src.changes(this.projectId, this.boardId, {
           upserts: upserts.slice(i, i + max) as never,
           deletes: deletes.slice(i, i + max),
-        });
+        }, { clientId: this.clientId });
         // 自分の書き込みより前の他人の変更を取りこぼさないよう、rev はここでは進めない（pull に任せる）。
         void r;
       }
