@@ -10,10 +10,10 @@ export class HttpError extends Error {
   }
 }
 
-async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function call<T>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<T> {
   const res = await fetch('/api' + path, {
     method,
-    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...extra },
     body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: 'same-origin',
   });
@@ -52,7 +52,7 @@ export class RemoteSource implements DataSource {
   entities(pid: string, bid: string, since?: number) {
     return call<EntitiesResponse>('GET', `${b(pid, bid)}/entities${since !== undefined ? `?since=${since}` : ''}`);
   }
-  changes(pid: string, bid: string, req: ChangesRequest) { return call<{ rev: number }>('POST', `${b(pid, bid)}/changes`, req); }
+  changes(pid: string, bid: string, req: ChangesRequest, opts?: { clientId?: string }) { return call<{ rev: number }>('POST', `${b(pid, bid)}/changes`, req, opts?.clientId ? { 'X-Client-Id': opts.clientId } : {}); }
   async uploadPhoto(pid: string, bid: string, photoId: string, blob: Blob) {
     const up = await call<UploadUrlResponse>('POST', `${b(pid, bid)}/photos/${encodeURIComponent(photoId)}/upload-url`, {
       contentType: blob.type || 'image/jpeg',

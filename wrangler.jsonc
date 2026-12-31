@@ -30,6 +30,10 @@
 
   "r2_buckets": [{ "binding": "PHOTOS", "bucket_name": "pcb-tracer-photos" }],
 
+  // 同時編集の知らせ（基板ごとの部屋。api/src/live.ts）。無料プランで使える SQLite 版の Durable Object。
+  "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "BoardRoom" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardRoom"] }],
+
   // 期限切れのセッションの掃除（1 日 1 回、UTC 18:00 = 日本時間 3:00）。
   "triggers": { "crons": ["0 18 * * *"] }
 

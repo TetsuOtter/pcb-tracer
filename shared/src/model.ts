@@ -95,6 +95,11 @@ export interface PhotoData {
   opacity: number;
   visible: boolean;
   order: number;
+  /**
+   * 保存するときに元の写真から切り抜いた左上（元の画素）と縮小率。元の写真の画素 p と保存した画素 q は
+   * q = (p − (x, y)) · scale。bundle の位置合わせ（元の写真の画素が基準）を当て直すのに使う。古いものには無い。
+   */
+  crop?: { x: number; y: number; scale: number } | null;
 }
 
 export interface TraceData {
@@ -102,6 +107,10 @@ export interface TraceData {
   pts: Pt[];
   net: string | null;
   note: string;
+  /** 表示の太さの倍率（1 = 標準。null・省略も標準）。 */
+  weight?: number | null;
+  /** bundle（写真からの自動トレースなど）で作ったもの。更新取り込みで置き換える。 */
+  auto?: boolean;
 }
 
 export interface ViaData {
@@ -115,6 +124,8 @@ export interface ViaData {
   tag: string | null;
   label: string;
   note: string;
+  /** bundle（写真からの自動トレースなど）で作ったもの。更新取り込みで置き換える。 */
+  auto?: boolean;
 }
 
 export interface PadData {
@@ -148,8 +159,10 @@ export interface LinkData {
   net: string | null;
   conf: Confidence;
   note: string;
-  /** CSV 取り込みで自動生成したもの。 */
+  /** CSV・bundle の取り込みで自動生成したもの。更新取り込みで置き換える。 */
   auto: boolean;
+  /** 表示の太さの倍率（1 = 標準。null・省略も標準）。 */
+  weight?: number | null;
 }
 
 export type PackageKind = 'qfp' | 'sop' | 'dip' | 'sip' | 'header' | 'two' | 'custom';

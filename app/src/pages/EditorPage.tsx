@@ -8,6 +8,7 @@ import { download } from '../data/bundle';
 import { compressImage } from '../data/compress';
 import { detectBoard, type Rect } from '../data/crop';
 import { CropDialog, type CropChoice } from './CropDialog';
+import { DropHint, ProgressBar, useFileDrop, type Progress } from './transfer';
 import { Engine, type Tool } from '../editor/engine';
 import * as G from '../editor/geom';
 import { TAG_COLORS, mergeNets, netMembers, netOf, newNetEnt, pruneEmptyNets } from '../editor/model';
@@ -110,7 +111,7 @@ function TopBar({ eng, project, board, src, pid, onBoard }: { eng: Engine; proje
 
 /* ================= 左：写真・層 ================= */
 function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: string; bid: string }) {
-  const [busy, setBusy] = useState('');
+  const [busy, setBusy] = useState<Progress | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [pendingFiles, setPendingFiles] = useState<File[] | null>(null);
   const [cropReq, setCropReq] = useState<null | { url: string; imgW: number; imgH: number; auto: Rect; name: string; index: number; count: number; resolve: (c: CropChoice) => void }>(null);
@@ -123,11 +124,16 @@ function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: 
     const r = eng.root.getBoundingClientRect();
     let order = photos.length ? Math.max(...photos.map((p) => p.data.order)) + 1 : 0;
     let restAuto = false;
+    // 1 枚 = 探す・圧縮・アップロードの 3 段階
+    const total = files.length * 3;
+    let done = 0;
+    const step = (label: string) => setBusy({ label, done: done++, total });
     for (const [fi, f] of files.entries()) {
+      const base = fi * 3;
       let bmp: ImageBitmap | null = null;
       try {
         if (!/^image\/(jpeg|png|webp|gif|bmp|tiff|avif)$/.test(f.type)) throw new Error('JPEG・PNG・WebP などの画像にしてください（HEIC は不可）');
-        setBusy(`基板を探しています: ${f.name}`);
+        done = base; step(`基板を探しています: ${f.name}`);
         bmp = await createImageBitmap(f, { imageOrientation: 'from-image' });
         const auto = await detectBoard(bmp);
         let rect: Rect | undefined = auto;
@@ -140,12 +146,12 @@ function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: 
           if (choice.kind === 'full') rect = undefined;
           else { rect = choice.rect; restAuto = choice.restAuto; }
         }
-        setBusy(`圧縮中: ${f.name}`);
+        step(`圧縮中: ${f.name}`);
         const c = await compressImage(f, rect, bmp);
         bmp.close(); bmp = null;
         if (c.blob.size > LIMITS.maxPhotoBytes) throw new Error(`大きすぎます（${(LIMITS.maxPhotoBytes / 1048576).toFixed(0)} MB まで）`);
         const { w, h } = c;
-        setBusy(`アップロード中: ${f.name}（${mb(c.before)} → ${mb(c.after)}）`);
+        step(`アップロード中: ${f.name}（${mb(c.before)} → ${mb(c.after)}）`);
         const id = newId('ph');
         const blobKey = await src.uploadPhoto(pid, bid, id, c.blob);
         // 画面中央に、幅が画面の 6 割になる大きさで置く。裏は表から透かした向き（左右反転）。
@@ -153,17 +159,19 @@ function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: 
         const ctr = eng.s2w(r.width / 2, r.height / 2);
         let H = G.mul(G.translate(ctr[0] - (w * s) / 2, ctr[1] - (h * s) / 2), G.scale(s));
         if (side === 'bottom') H = G.mul(H, G.mul(G.translate(w, 0), G.MIRROR_X));
-        const data: PhotoData = { name: f.name, blobKey, side, w, h, H: G.normalize(H), pairs: [], alignMode: 'auto', mirrored: side === 'bottom', opacity: 1, visible: true, order: order++ };
+        const data: PhotoData = { name: f.name, blobKey, side, w, h, H: G.normalize(H), pairs: [], alignMode: 'auto', mirrored: side === 'bottom', opacity: 1, visible: true, order: order++, crop: { x: c.offset[0], y: c.offset[1], scale: c.scale } };
         eng.store.transact((wr) => wr.put({ id, kind: 'photo', data }));
         eng.activePhoto = id;
       } catch (e) { bmp?.close(); eng.toast(`${f.name}: ${(e as Error).message}`); }
     }
-    setBusy('');
+    setBusy(null);
     if (photos.length) eng.setTool('align');
     else eng.fit();
   }
 
   const upd = (ph: Ent<'photo'>, patch: Partial<PhotoData>, refit = false) => eng.updatePhoto(ph, patch, refit);
+  // 画像を落とすと、表か裏かを聞いてから追加する。
+  const dragging = useFileDrop((f) => { const imgs = f.filter((x) => x.type.startsWith('image/')); if (imgs.length) setPendingFiles(imgs); else eng.toast('画像ファイルではありません'); }, !ro && !busy && !cropReq);
 
   return (
     <div className="ed-left panel">
@@ -194,7 +202,8 @@ function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: 
             <button className="btn small" onClick={() => setPendingFiles(null)}>やめる</button></div>
         </div>
       )}
-      {busy && <div className="note">{busy}</div>}
+      <ProgressBar p={busy} />
+      <DropHint show={dragging} text="ここに落とすと写真を追加します" />
       {cropReq && <CropDialog {...cropReq} onDone={cropReq.resolve} />}
       {active && !ro && (
         <details className="photo-detail" open={eng.tool === 'align'}>
@@ -223,7 +232,7 @@ function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: 
           <input type="checkbox" checked={!eng.hiddenLayers.has(l.id)} onClick={(e) => e.stopPropagation()} onChange={(e) => { if (e.target.checked) eng.hiddenLayers.delete(l.id); else eng.hiddenLayers.add(l.id); eng.request(); eng.emitUi(); }} />
           <span className="sw" style={{ background: l.color }} />
           <span className="grow">{l.name}</span>
-          <span className="mut small">{l.side === 'top' ? '実線' : l.side === 'bottom' ? '破線' : '点線'}</span>
+          <span className="mut small">{l.side === 'top' ? '表' : l.side === 'bottom' ? '裏' : '内層'}</span>
         </div>
       ))}
       <label className="small"><input type="checkbox" checked={eng.dimOtherLayers} onChange={(e) => { eng.dimOtherLayers = e.target.checked; eng.request(); eng.emitUi(); }} /> 描く層以外を薄く</label>
@@ -339,6 +348,12 @@ function Props({ eng, e }: { eng: Engine; e: AnyEnt }) {
       {e.kind === 'pad' && (
         <div className="field"><label>種類</label><select value={e.data.layer ?? ''} disabled={ro} onChange={(ev) => put({ layer: ev.target.value || null })}><option value="">スルーホール</option>{eng.board.layers.filter((l) => l.side !== 'inner').map((l) => <option key={l.id} value={l.id}>表面実装（{l.name}）</option>)}</select></div>
       )}
+      {(e.kind === 'trace' || e.kind === 'link') && (
+        <div className="field"><label>太さ</label>
+          <input type="range" min={0.5} max={6} step={0.25} value={e.data.weight ?? 1} disabled={ro} onChange={(ev) => put({ weight: +ev.target.value === 1 ? null : +ev.target.value })} />
+          <span className="mut small">×{(e.data.weight ?? 1).toFixed(2).replace(/\.?0+$/, '')}</span>
+        </div>
+      )}
       {e.kind === 'link' && (
         <div className="field"><label>根拠</label><select value={e.data.conf} disabled={ro} onChange={(ev) => put({ conf: ev.target.value })}>{CONFIDENCES.map((c) => <option key={c} value={c}>{c || '（未設定）'}</option>)}</select></div>
       )}
@@ -403,10 +418,16 @@ function StatusBar({ eng }: { eng: Engine }) {
   return (
     <div className="ed-status">
       <span>倍率 {(eng.view.s * 100).toFixed(0)}%</span>
+      <span title="配線・結線の太さ（画面全体・一時的。保存しない）">線 <input type="range" className="mini-range" min={0.5} max={6} step={0.25} value={eng.lineScale} onChange={(ev) => { eng.lineScale = +ev.target.value; eng.emitUi(); eng.request(); }} /> ×{eng.lineScale}</span>
       <span>x {eng.cursorWorld[0].toFixed(0)} y {eng.cursorWorld[1].toFixed(0)}</span>
       {eng.penMode && <span title="Pencil を使ったので、指は画面移動と選択だけにしています">✏️ Pencil モード <button className="link" onClick={() => { eng.penMode = false; eng.emitUi(); }}>解除</button></span>}
       {eng.readonly && <span className="badge">閲覧のみ</span>}
       <span className="grow" />
+      {st.liveConnected && (
+        <span className="peers" title={'この基板を開いている端末\n' + st.peers.map((x) => `${x.login}（${x.device}）${x.cid === st.clientId ? ' ← この画面' : ''}`).join('\n')}>
+          ● 同時編集 {st.peers.length} 台{st.peers.length > 1 ? `：${st.peers.filter((x) => x.cid !== st.clientId).map((x) => x.device).join('・')}` : ''}
+        </span>
+      )}
       <span className={st.syncState === 'error' || st.syncState === 'offline' ? 'error' : 'mut'} title={st.syncError}>{sync}</span>
     </div>
   );
@@ -508,8 +529,8 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
       <div className="help small">
         <p><b>表示</b>：ホイール・ピンチで拡大縮小。空き場所のドラッグ、右ドラッグ、Space＋ドラッグ、指 1 本で画面移動。<kbd>F</kbd> で全体。</p>
         <p><b>写真</b>：<kbd>Tab</kbd>／<kbd>⇧Tab</kbd>（画面下の ◀▶）で 1 枚ずつ表示、<kbd>`</kbd> で全部。1 枚表示中に <kbd>Space</kbd>（画面下の「見比べ」）を押している間は直前の写真。表と裏の見比べに使います。1 枚表示にすると、描く層もその写真の面に切り替わります。</p>
-        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定。表は実線、裏は破線、内層は点線。</p>
-        <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。端は 2 つとも、ビア・ピン・配線の頂点に付けます。部品やビアを動かすと追従します。</p>
+        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定。配線は写真で見える銅箔をなぞる線なので、どの層も実線（縁取りの色が層の色）。</p>
+        <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。点線の直線で描きます（実測は点が細かい）。端は 2 つとも、ビア・ピン・配線の頂点に付けます。部品やビアを動かすと追従します。</p>
         <p><b>部品 U</b>：IC・コネクタなどを置いて、全ピンを並べます。ネットリスト（CSV）を取り込むと、ピンにネットが付き、「既知のつながりを結線で引く」で一覧表の配線が全部画面に出ます。</p>
         <p><b>ビア A・ピン P</b>：置くだけ。ピンには「IC1-50 /CS0」のように名前を付けられます。<b>色 C</b>：ビア・ピンに印の色（表と裏の対応を示す用）。数字キーで色を選択。<b>ネット割当 N</b>：右でネットを選んでから押す。</p>
         <p><b>位置合わせ R</b>：左で写真を選び、① 位置の分かっている点 → ② この写真の上の同じ点、を押します。</p>

@@ -9,6 +9,8 @@ export interface Deps {
   now(): Date;
   /** project / board の id。isValidId を満たす。 */
   newId(): string;
+  /** 保存したことを、その基板を開いている端末に知らせる（無ければ知らせない）。 */
+  live?: { notify(projectId: string, boardId: string, rev: number, cid: string): Promise<void> };
 }
 
 export function base64url(bytes: Uint8Array): string {

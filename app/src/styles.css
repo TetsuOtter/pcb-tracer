@@ -93,3 +93,20 @@ kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 3
 .crop-ne { left: 100%; top: 0; cursor: nesw-resize; } .crop-sw { left: 0; top: 100%; cursor: nesw-resize; }
 .crop-nw { left: 0; top: 0; cursor: nwse-resize; } .crop-se { left: 100%; top: 100%; cursor: nwse-resize; }
 @media (pointer: coarse) { .crop-h { width: 34px; height: 34px; } }
+
+.mini-range { width: 90px; vertical-align: middle; }
+@media (pointer: coarse) { .mini-range { width: 130px; } }
+
+/* 進み具合 */
+.progress { margin: 8px 0; }
+.progress-track { height: 8px; border-radius: 4px; background: rgba(255, 255, 255, .12); overflow: hidden; }
+.progress-fill { height: 100%; background: #4da3ff; transition: width .25s ease; }
+.progress-fill.indeterminate { width: 30%; animation: progress-slide 1.2s ease-in-out infinite; }
+@keyframes progress-slide { 0% { margin-left: -30%; } 100% { margin-left: 100%; } }
+.progress-label { margin-top: 4px; overflow-wrap: anywhere; }
+
+/* ドラッグ＆ドロップの案内 */
+.drop-hint { position: fixed; inset: 0; z-index: 1000; pointer-events: none; display: flex; align-items: center; justify-content: center; background: rgba(20, 60, 120, .35); border: 3px dashed #4da3ff; }
+.drop-hint > div { background: #1b2230; color: #fff; padding: 14px 20px; border-radius: 8px; font-size: 15px; box-shadow: 0 4px 24px rgba(0, 0, 0, .5); }
+
+.peers { color: #6fdc8c; white-space: nowrap; }
