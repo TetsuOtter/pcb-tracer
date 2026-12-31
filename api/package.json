@@ -12,7 +12,7 @@
     "@pcb-tracer/shared": "*",
     "miniflare": "^5.20261217.1",
     "typescript": "^5.9.0",
-    "vitest": "^3.2.0",
+    "vitest": "^5.1.2",
     "wrangler": "^4.177.0"
   }
 }
