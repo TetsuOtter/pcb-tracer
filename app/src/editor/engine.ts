@@ -652,15 +652,15 @@ export class Engine {
         // 指 1 本は離すまで決めない（2 本目が来たらピンチ、動いたら画面移動、そのまま離したらタップ）。
         this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
         // ただし、選んであるもの（その折れ点）の上から指でドラッグしたら、それを動かす（iPad での位置の調整）。
-        if (this.tool === 'select' && !this.readonly && this.sel) {
+        if ((this.tool === 'select' || this.tool === 'via' || this.tool === 'pad') && !this.readonly && this.sel) {
           const w = this.s2w(sp[0], sp[1]);
           const hit = this.startResize(w, sp, 20) ? null : this.pick(w, 14);
           if (hit && hit.ent.id === this.sel) {
-            if (hit.kind === 'vertex' && hit.ent.kind === 'trace') {
+            if (hit.kind === 'vertex' && hit.ent.kind === 'trace' && this.tool === 'select') {
               this.gesture = { kind: 'vertex', id: hit.ent.id, vtx: hit.vtx!, orig: hit.ent };
               this.selVtx = hit.vtx!;
               this.request(); this.emitUi();
-            } else if (hit.kind !== 'link') this.startMove(hit.ent, w);
+            } else if (hit.kind !== 'link' && this.canMove(hit.ent)) this.startMove(hit.ent, w);
           }
         }
       }
@@ -841,10 +841,10 @@ export class Engine {
         if ((hit?.ent.id ?? null) !== this.sel) this.selVtx = null;
         this.sel = hit?.ent.id ?? null;
         this.selNet = hit ? netOf(hit.ent) : null;
-        if (hit && !this.readonly && (hit.kind === 'node' || hit.kind === 'comp' || hit.kind === 'note')) this.startMove(hit.ent, w);
+        if (hit && !this.readonly && (hit.kind === 'comp' || hit.kind === 'note')) this.startMove(hit.ent, w);
         // 選んである配線の線の上を押したら、配線全体をドラッグで動かす（写真からの微妙なずれの調整）
         else if (hit && !this.readonly && hit.kind === 'seg' && wasSel === hit.ent.id) this.startMove(hit.ent, w);
-        else if (!hit && ptype === 'mouse') this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
+        else if ((!hit || hit.kind === 'node') && ptype === 'mouse') this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
         if (dbl && hit) { const n = netOf(hit.ent); if (n) this.zoomToNet(n); }
         this.request(); this.emitUi();
         return;
@@ -889,6 +889,17 @@ export class Engine {
     this.view.tx = r.width / 2 - n.data.at[0] * this.view.s - 120;
     this.view.ty = r.height / 2 - n.data.at[1] * this.view.s + 60;
     this.request(); this.emitUi();
+  }
+
+  /**
+   * 今の道具で動かせるか。ビア・ピンはめったに動かさず、選ぶだけのつもりでずらすと配線まで変わるので、
+   * それぞれの道具のときだけにする。部品のピンは部品ごと動かす。
+   */
+  canMove(e: AnyEnt): boolean {
+    if (this.readonly) return false;
+    if (e.kind === 'via') return this.tool === 'via';
+    if (e.kind === 'pad') return this.tool === 'pad' && !e.data.comp;
+    return this.tool === 'select';
   }
 
   private startMove(ent: AnyEnt, w: Pt) {
@@ -1015,7 +1026,13 @@ export class Engine {
 
   /* ----- ビア・ピン ----- */
   private placeNode(w: Pt, hit: Hit | null) {
-    if (hit && hit.kind === 'node') { this.sel = hit.ent.id; this.selNet = netOf(hit.ent); this.request(); this.emitUi(); return; }
+    if (hit && hit.kind === 'node') {
+      this.sel = hit.ent.id;
+      this.selNet = netOf(hit.ent);
+      if (this.canMove(hit.ent)) { this.snap = null; this.startMove(hit.ent, w); }
+      this.request(); this.emitUi();
+      return;
+    }
     let label = '';
     if (this.tool === 'pad') {
       const l = prompt('ピン名（例: IC1-50 /CS0）。空欄のままでも置けます', '');
@@ -1305,6 +1322,10 @@ export class Engine {
   nudgeSelected(d: Pt) {
     const e = this.sel ? this.store.get(this.sel) : undefined;
     if (!e) return;
+    if (isNode(e) && !this.canMove(e)) {
+      this.toast(e.kind === 'pad' && e.data.comp ? '部品のピンは、部品を選んで動かしてください' : `${e.kind === 'via' ? 'ビア' : 'ピン'}は、「${e.kind === 'via' ? 'ビア' : 'ピン'}」の道具のときだけ動かせます`);
+      return;
+    }
     if (e.kind === 'trace' && this.selVtx !== null && e.data.pts[this.selVtx]) {
       const pts = e.data.pts.map((q, i) => (i === this.selVtx ? [+(q[0] + d[0]).toFixed(1), +(q[1] + d[1]).toFixed(1)] as Pt : q));
       this.store.transact((w) => w.put({ ...e, data: { ...e.data, pts } }));
