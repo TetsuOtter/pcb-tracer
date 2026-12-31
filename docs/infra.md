@@ -59,9 +59,9 @@ flowchart LR
 | `terraform plan`：差分を PR のコメントと Job summary に出す（更新のたびに書き換え） | `infra.yml` | `infra-plan` | `infra/`・ワークフロー・`mise.toml` を変える PR（フォークからは走らない） |
 | `infra-plan`：plan を作り Job summary に出す | `deploy.yml` | `infra-plan`（読み取り専用の鍵） | main への push・手動実行 |
 | `infra-apply`：その plan だけを apply | `deploy.yml` | `infra-apply`（承認が要る。main だけ） | plan に変更があったとき |
-| `deploy`：テスト → ビルド → migration → `wrangler deploy` | `deploy.yml` | `production`（承認なし。main だけ） | plan に変更が無かったとき、または apply の後 |
+| `deploy`：テスト → ビルド → migration → `wrangler deploy` | `deploy.yml` | `production`（承認が要る。main だけ） | plan に変更が無かったとき、または apply の後 |
 
-承認する人は、実行画面の Job summary で plan を見てから `infra-apply` を承認する（Review deployments）。拒否すればデプロイもしない。承認した plan の後に状態が変わっていたら、apply は「古い plan」として失敗する（もう一度流して plan を作り直す）。
+承認する人は、実行画面の Job summary で plan を見てから `infra-apply` を承認する（Review deployments）。拒否すればデプロイもしない。`deploy` も毎回承認を待つ（`infra/` に変更が無ければ承認は 1 回、あれば 2 回）。承認した plan の後に状態が変わっていたら、apply は「古い plan」として失敗する（もう一度流して plan を作り直す）。
 
 鍵は environment ごとに分け、ジョブに要るものだけを渡す。
 
@@ -113,7 +113,7 @@ environment（リポジトリ → Settings → Environments）はもう作って
 
 - `infra-plan`：保護なし（PR の plan でも使う。フォークからの PR には secret は渡らない）
 - `infra-apply`：Required reviewers（リポジトリの持ち主）、Deployment branches は main だけ
-- `production`：Deployment branches は main だけ
+- `production`：Required reviewers（リポジトリの持ち主）、Deployment branches は main だけ（承認なしにはデプロイしない）
 
 値は `scripts/set-secrets.sh` で入れる（自分の端末で実行する。入力は画面に出ず、gh へは標準入力で渡す）。
 

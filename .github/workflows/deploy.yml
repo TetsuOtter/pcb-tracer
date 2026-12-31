@@ -1,8 +1,8 @@
 name: Deploy
 
 # main への push ごとに:
-#   infra-plan（読み取り専用の鍵）→ 変更があれば infra-apply（承認を待ち、その plan だけを apply）→ deploy
-# 承認する人は、実行画面の Job summary で plan を見てから infra-apply を承認する。
+#   infra-plan（読み取り専用の鍵）→ 変更があれば infra-apply（承認を待ち、その plan だけを apply）→ deploy（承認を待つ）
+# 承認する人は、実行画面の Job summary で plan を見てから infra-apply を承認する。デプロイも毎回承認が要る。
 on:
   push:
     branches: [main]
@@ -118,7 +118,7 @@ jobs:
        needs.infra-apply.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # デプロイ用の鍵と Worker の秘密の値を置く environment。承認は付けない（main だけ）。
+    # デプロイ用の鍵と Worker の秘密の値を置く environment。Required reviewers で承認を待つ（main だけ）。
     environment: production
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
