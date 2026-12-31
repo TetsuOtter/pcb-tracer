@@ -78,7 +78,7 @@ describe('bundle で更新（JSON だけ）', () => {
     expect(got.has('vAuto')).toBe(false);
     expect(got.has('vHand')).toBe(true);
 
-    expect(rep.boards[0]).toMatchObject({ name: 'CONT', created: false, deleted: 2, photosKept: 1, photosAdded: 0, photosSkipped: [] });
+    expect(rep.boards[0]).toMatchObject({ name: 'CONT', created: false, deleted: 2, photosKept: 1, photosAdded: 0, photosSkipped: [], photosRealigned: 0 });
     expect(steps.at(-1)).toBeGreaterThan(0);
   });
 
@@ -97,5 +97,32 @@ describe('bundle で更新（JSON だけ）', () => {
     const b2: Bundle = { ...bundle, boards: [{ name: 'IF', layers: LAYERS, entities: [{ id: 'ph_if', kind: 'photo', data: photo('if.jpg') }, { id: 'n1', kind: 'net', data: net('A') }] as never }] };
     const rep = await updateFromBundle(src, pid, [new File([JSON.stringify(b2)], 'x.json')], () => {});
     expect(rep.boards[0]).toMatchObject({ name: 'IF', created: true, added: 1, photosSkipped: ['if.jpg'] });
+  });
+});
+
+describe('写真の位置合わせも bundle に合わせる', () => {
+  it('取り込みのときの切り抜き・縮小を当て直して H を入れ、記録の無い写真は知らせる', async () => {
+    const src = new LocalSource();
+    const p = await src.createProject('PF');
+    const b = await src.createBoard(p.id, 'CONT', LAYERS);
+    const crop = { x: 100, y: 50, scale: 0.5 };
+    await src.changes(p.id, b.id, { upserts: [
+      { id: 'phA', kind: 'photo', data: { ...photo('a.jpg', [9, 0, 0, 0, 9, 0, 0, 0, 1]), blobKey: 'r2/a', opacity: 0.4, crop } },
+      { id: 'phB', kind: 'photo', data: { ...photo('b.jpg'), blobKey: 'r2/b' } }, // 古い取り込み（crop 無し）
+    ] as never, deletes: [] });
+    // bundle の H は元の写真の画素 → 基板（x を 2 倍して 10 足す）
+    const bH = [2, 0, 10, 0, 1, 0, 0, 0, 1];
+    const bun: Bundle = { ...bundle, boards: [{ name: 'CONT', layers: LAYERS, entities: [{ id: 'x1', kind: 'photo', data: photo('a.jpg', bH) }, { id: 'x2', kind: 'photo', data: photo('b.jpg', bH) }] as never }] };
+    const rep = await updateFromBundle(src, p.id, [new File([JSON.stringify(bun)], 'x.json')], () => {}, { alignPhotos: true });
+    expect(rep.boards[0]).toMatchObject({ photosRealigned: 1, photosAlignSkipped: ['b.jpg'] });
+    const a = (await src.entities(p.id, b.id)).entities.find((e) => e.id === 'phA')!.data as { H: number[]; opacity: number; blobKey: string };
+    // 保存した画素 q=(0,0) は元の (100,50) → 基板 (2*100+10, 50) = (210, 50)
+    const [h0, h1, h2, h3, h4, h5, h6, h7, h8] = a.H;
+    const w = h6 * 0 + h7 * 0 + h8;
+    expect([(h0 * 0 + h1 * 0 + h2) / w, (h3 * 0 + h4 * 0 + h5) / w]).toEqual([210, 50]);
+    // q=(1,0) は元の (102,50) → (214, 50)
+    const w1 = h6 + h8;
+    expect([(h0 + h2) / w1, (h3 + h5) / w1]).toEqual([214, 50]);
+    expect(a).toMatchObject({ opacity: 0.4, blobKey: 'r2/a' });
   });
 });

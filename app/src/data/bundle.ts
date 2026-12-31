@@ -54,6 +54,7 @@ async function uploadBundlePhoto(src: DataSource, pid: string, boardId: string, 
   d.H = adjustH(d.H, c.offset, c.scale);
   d.pairs = d.pairs.map((p) => ({ ...p, px: adjustPx(p.px, c.offset, c.scale) }));
   d.w = c.w; d.h = c.h;
+  d.crop = { x: c.offset[0], y: c.offset[1], scale: c.scale };
   step(`写真をアップロード中 ${file.name}（${(c.before / 1048576).toFixed(1)} → ${(c.after / 1048576).toFixed(1)} MB）`);
   d.blobKey = await src.uploadPhoto(pid, boardId, e.id, c.blob);
 }
@@ -99,7 +100,12 @@ export async function importBundle(src: DataSource, files: File[], progress: OnP
 
 /** 更新取り込みの結果。 */
 export interface UpdateReport {
-  boards: Array<{ name: string; created: boolean; added: number; updated: number; deleted: number; photosKept: number; photosAdded: number; photosSkipped: string[] }>;
+  boards: Array<{
+    name: string; created: boolean; added: number; updated: number; deleted: number;
+    photosKept: number; photosAdded: number; photosSkipped: string[];
+    /** 位置合わせを bundle に合わせた写真の数と、切り抜きの記録が無くて合わせられなかった写真。 */
+    photosRealigned: number; photosAlignSkipped: string[];
+  }>;
 }
 
 type BEnt = Pick<AnyEntity, 'id' | 'kind' | 'data'>;
@@ -109,9 +115,12 @@ type BEnt = Pick<AnyEntity, 'id' | 'kind' | 'data'>;
  * - 基板は名前で、ネットは名前、部品は部品番号、ピンは「部品番号＋ピン番号」（部品の無いものは名前）、写真はファイル名で対応させる。
  *   対応したものは今の id のまま、bundle の内容で書き換える（色・タグ・太さと、空でないメモは今のまま）。
  * - 自動で作ったもの（auto の配線・結線・ビア）は、bundle に無くなったら消す。人が描いたものは消さない。
- * - 写真は、同じ名前のものがあれば今のもの（位置合わせも）をそのまま使う。無い写真は、ファイルが選ばれていれば追加する。
+ * - 写真は、同じ名前のものがあれば今のものをそのまま使う。opts.alignPhotos のときだけ、位置合わせを bundle のものにする
+ *   （取り込みのときの切り抜き・縮小の記録 crop を使って当て直す。記録の無い古い写真は合わせられない）。
+ *   無い写真は、ファイルが選ばれていれば追加する。
  */
-export async function updateFromBundle(src: DataSource, pid: string, files: File[], progress: OnProgress, opts: { autoCrop: boolean } = { autoCrop: true }): Promise<UpdateReport> {
+export async function updateFromBundle(src: DataSource, pid: string, files: File[], progress: OnProgress, opts: { autoCrop?: boolean; alignPhotos?: boolean } = {}): Promise<UpdateReport> {
+  const autoCrop = opts.autoCrop ?? true;
   const { jsonFile, images } = parseBundleFiles(files);
   const b = await readBundle(jsonFile);
   const proj = await src.getProject(pid);
@@ -121,7 +130,7 @@ export async function updateFromBundle(src: DataSource, pid: string, files: File
   const step = (label: string) => progress({ label, done: Math.min(done, total), total });
 
   for (const bd of b.boards) {
-    const r: UpdateReport['boards'][number] = { name: bd.name, created: false, added: 0, updated: 0, deleted: 0, photosKept: 0, photosAdded: 0, photosSkipped: [] };
+    const r: UpdateReport['boards'][number] = { name: bd.name, created: false, added: 0, updated: 0, deleted: 0, photosKept: 0, photosAdded: 0, photosSkipped: [], photosRealigned: 0, photosAlignSkipped: [] };
     report.boards.push(r);
     step(`基板「${bd.name}」を読み込み中`);
     let board = proj.boards.find((x) => x.name === bd.name);
@@ -170,11 +179,23 @@ export async function updateFromBundle(src: DataSource, pid: string, files: File
       keep.add(id);
       const old = byId.get(id);
       if (e.kind === 'photo') {
-        if (old) { r.photosKept++; continue; } // 位置合わせも含めて今のまま
+        if (old) {
+          r.photosKept++;
+          if (!opts.alignPhotos) continue; // 位置合わせも含めて今のまま
+          const od = old.data as PhotoData, bdata = e.data as PhotoData;
+          if (!od.crop) { r.photosAlignSkipped.push(od.name); continue; }
+          const off: [number, number] = [od.crop.x, od.crop.y];
+          const H = adjustH(bdata.H, off, od.crop.scale);
+          const pairs = bdata.pairs.map((p) => ({ ...p, px: adjustPx(p.px, off, od.crop!.scale) }));
+          if (JSON.stringify([H, pairs, bdata.alignMode]) === JSON.stringify([od.H, od.pairs, od.alignMode])) continue;
+          upserts.push({ id, kind: 'photo', data: { ...od, H, pairs, alignMode: bdata.alignMode } });
+          r.photosRealigned++;
+          continue;
+        }
         const file = images.get(photoFileName(e.data as PhotoData));
         if (!file) { r.photosSkipped.push(photoFileName(e.data as PhotoData)); continue; }
         const data = structuredClone(e.data) as PhotoData;
-        await uploadBundlePhoto(src, pid, board.id, { id, data }, file, opts.autoCrop, (l) => step(l));
+        await uploadBundlePhoto(src, pid, board.id, { id, data }, file, autoCrop, (l) => step(l));
         upserts.push({ id, kind: 'photo', data });
         r.photosAdded++;
         continue;

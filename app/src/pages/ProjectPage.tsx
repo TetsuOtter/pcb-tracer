@@ -25,12 +25,13 @@ export function ProjectPage({ src, user, pid, header }: { src: DataSource; user:
 
   const [busy, setBusy] = useState<Progress | null>(null);
   const [report, setReport] = useState<UpdateReport | null>(null);
+  const [alignPhotos, setAlignPhotos] = useState(false);
   const load = () => src.getProject(pid).then(setP, (e) => setErr((e as Error).message));
   async function onUpdate(files: File[]) {
     if (!files.length || busy) return;
     if (!files.some((f) => f.name.toLowerCase().endsWith('.json'))) { setErr('bundle の JSON ファイルがありません'); return; }
     setErr(''); setReport(null);
-    try { setReport(await updateFromBundle(src, pid, files, setBusy)); await load(); }
+    try { setReport(await updateFromBundle(src, pid, files, setBusy, { alignPhotos })); await load(); }
     catch (e) { setErr((e as Error).message); }
     finally { setBusy(null); }
   }
@@ -54,6 +55,9 @@ export function ProjectPage({ src, user, pid, header }: { src: DataSource; user:
           </h2>
           <div className="hstack">
             {canEdit && (
+              <label className="small" title="写真の位置合わせも bundle のものにします（画面で合わせ直した分は上書きされます）"><input type="checkbox" checked={alignPhotos} onChange={(e) => setAlignPhotos(e.target.checked)} /> 写真の位置合わせも更新</label>
+            )}
+            {canEdit && (
               <label className="btn" title="bundle の JSON で中身を更新します（写真は送り直しません。新しい写真だけ、一緒に選べば追加します）">
                 bundle で更新…
                 <input type="file" multiple hidden accept=".json,image/*" onChange={(e) => { void onUpdate([...(e.target.files ?? [])]); e.target.value = ''; }} />
@@ -72,7 +76,9 @@ export function ProjectPage({ src, user, pid, header }: { src: DataSource; user:
               {report.boards.map((r) => (
                 <li key={r.name}>
                   {r.name}{r.created ? '（新しい基板）' : ''}：追加 {r.added}・更新 {r.updated}・削除 {r.deleted}（自動のもの）・写真 そのまま {r.photosKept}／追加 {r.photosAdded}
+                  {r.photosRealigned > 0 && <>・位置合わせを更新 {r.photosRealigned}</>}
                   {r.photosSkipped.length > 0 && <span className="error">　ファイルが無く追加しなかった写真: {r.photosSkipped.join(', ')}</span>}
+                  {r.photosAlignSkipped.length > 0 && <span className="error">　切り抜きの記録が無く位置合わせを更新できなかった写真（取り込み直しが要る）: {r.photosAlignSkipped.join(', ')}</span>}
                 </li>
               ))}
             </ul>

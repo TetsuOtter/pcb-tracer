@@ -95,6 +95,11 @@ export interface PhotoData {
   opacity: number;
   visible: boolean;
   order: number;
+  /**
+   * 保存するときに元の写真から切り抜いた左上（元の画素）と縮小率。元の写真の画素 p と保存した画素 q は
+   * q = (p − (x, y)) · scale。bundle の位置合わせ（元の写真の画素が基準）を当て直すのに使う。古いものには無い。
+   */
+  crop?: { x: number; y: number; scale: number } | null;
 }
 
 export interface TraceData {

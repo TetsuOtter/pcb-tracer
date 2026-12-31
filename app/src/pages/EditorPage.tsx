@@ -159,7 +159,7 @@ function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: 
         const ctr = eng.s2w(r.width / 2, r.height / 2);
         let H = G.mul(G.translate(ctr[0] - (w * s) / 2, ctr[1] - (h * s) / 2), G.scale(s));
         if (side === 'bottom') H = G.mul(H, G.mul(G.translate(w, 0), G.MIRROR_X));
-        const data: PhotoData = { name: f.name, blobKey, side, w, h, H: G.normalize(H), pairs: [], alignMode: 'auto', mirrored: side === 'bottom', opacity: 1, visible: true, order: order++ };
+        const data: PhotoData = { name: f.name, blobKey, side, w, h, H: G.normalize(H), pairs: [], alignMode: 'auto', mirrored: side === 'bottom', opacity: 1, visible: true, order: order++, crop: { x: c.offset[0], y: c.offset[1], scale: c.scale } };
         eng.store.transact((wr) => wr.put({ id, kind: 'photo', data }));
         eng.activePhoto = id;
       } catch (e) { bmp?.close(); eng.toast(`${f.name}: ${(e as Error).message}`); }
