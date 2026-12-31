@@ -4,6 +4,11 @@ resource "cloudflare_d1_database" "main" {
   account_id            = var.account_id
   name                  = "pcb-tracer"
   primary_location_hint = var.location
+  # 書かないと provider（5.30）が毎回 in-place の更新を出す（file_size などが known after apply になる）。
+  # 作ったときの値（読み取りの複製なし）をそのまま書いておく。
+  read_replication = {
+    mode = "disabled"
+  }
 
   lifecycle {
     # 作り直すと中身が消えるので、Terraform からは消させない。
