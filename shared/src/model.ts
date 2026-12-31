@@ -67,7 +67,7 @@ export type Confidence = (typeof CONFIDENCES)[number];
 
 /* ---------- 基板の中身（entity）。同期の単位は 1 entity。 ---------- */
 
-export type EntityKind = 'net' | 'photo' | 'trace' | 'via' | 'pad' | 'link' | 'component';
+export type EntityKind = 'net' | 'photo' | 'trace' | 'via' | 'pad' | 'link' | 'component' | 'note';
 
 export interface NetData {
   name: string;
@@ -200,6 +200,24 @@ export interface ComponentData {
   note: string;
 }
 
+/**
+ * 吹き出しメモ。基板の座標 at を指して、人や AI が指示・質問・気づきを残す。
+ * ref があれば、その entity（部品・ピン・ビア・配線）についてのメモ（位置は at のまま）。
+ */
+export interface NoteData {
+  at: Pt;
+  text: string;
+  /** 書いた人の login（AI からなら CLI が付ける名前）。 */
+  author: string;
+  /** 吹き出しの本文を置く向き（at からのずれ、画面の画素）。null なら右上。 */
+  offset: Pt | null;
+  ref: string | null;
+  /** 表示する層（null = どの面でも出す）。 */
+  layer: string | null;
+  resolved: boolean;
+  color: string | null;
+}
+
 export interface EntityDataMap {
   net: NetData;
   photo: PhotoData;
@@ -208,6 +226,7 @@ export interface EntityDataMap {
   pad: PadData;
   link: LinkData;
   component: ComponentData;
+  note: NoteData;
 }
 
 export interface Entity<K extends EntityKind = EntityKind> {

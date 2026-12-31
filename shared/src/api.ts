@@ -80,6 +80,50 @@ export interface PhotoUrlResponse {
   expiresAt: string;
 }
 
+/* ---------- AI・CLI 用の API トークン ---------- */
+
+/**
+ * トークンでできること。
+ * - role: そのトークンで使える最大の権限（実際はプロジェクトでの自分の権限と小さい方）
+ * - projects: 使えるプロジェクトの id（null = 自分の全プロジェクト）
+ * トークンではトークン自体・メンバーの管理と、プロジェクト・基板の削除はできない。
+ */
+export type TokenRole = 'viewer' | 'editor';
+export interface ApiTokenInfo {
+  id: string;
+  name: string;
+  role: TokenRole;
+  projects: string[] | null;
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt: string | null;
+}
+/** POST /api/tokens（cookie のログインからだけ） */
+export interface CreateTokenRequest {
+  name: string;
+  role: TokenRole;
+  projects: string[] | null;
+  /** 有効な日数（1〜365）。 */
+  days: number;
+}
+/** token はこのときだけ返す（サーバにはハッシュしか残らない）。 */
+export interface CreateTokenResponse extends ApiTokenInfo {
+  token: string;
+}
+export const TOKEN_PREFIX = 'pct_';
+
+/*
+ * ブラウザで承認する CLI のログイン（デバイスコード方式）。
+ * 1. CLI が POST /api/cli/start → deviceCode（CLI だけが持つ秘密）と userCode（人が見比べる短い符号）
+ * 2. 人がブラウザで #/ai/approve?code=userCode を開き、内容を確かめて承認（cookie のログインで）
+ * 3. CLI が POST /api/cli/poll で待ち、承認されたらそのときトークンを受け取る（サーバに平文を残さない）
+ */
+export interface CliStartRequest { name: string }
+export interface CliStartResponse { deviceCode: string; userCode: string; verifyUrl: string; interval: number; expiresAt: string }
+export interface CliRequestInfo { userCode: string; name: string; expiresAt: string }
+export interface CliApproveRequest { userCode: string; role: TokenRole; projects: string[] | null; days: number }
+export type CliPollResponse = { status: 'pending' } | { status: 'denied' } | ({ status: 'ok' } & CreateTokenResponse);
+
 export const LIMITS = {
   projectName: 100,
   boardName: 100,
@@ -87,4 +131,8 @@ export const LIMITS = {
   maxUpsertsPerRequest: 500,
   maxEntityJsonBytes: 30000,
   maxPhotoBytes: 50 * 1024 * 1024,
+  tokenName: 60,
+  maxTokensPerUser: 20,
+  maxTokenDays: 365,
+  noteText: 4000,
 } as const;

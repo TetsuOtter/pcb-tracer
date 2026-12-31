@@ -26,7 +26,10 @@ export const projects: RouteDef = {
   name: 'projects',
   route: 'projects',
   handlers: {
-    GET: async ({ deps, user }) => ok(await listProjectsFor(deps, user.githubId)),
+    GET: async ({ deps, user, scope }) => {
+      const list = await listProjectsFor(deps, user.githubId);
+      return ok(scope?.projects ? list.filter((x) => scope.projects!.includes(x.id)) : list);
+    },
     POST: async ({ req, deps, user }) => {
       const body = jsonBody(req) as Partial<CreateProjectRequest>;
       const name = validName(body.name, LIMITS.projectName, 'プロジェクト名');
@@ -48,6 +51,7 @@ export const projects: RouteDef = {
 export const project: RouteDef = {
   name: 'project',
   route: 'projects/{projectId}',
+  noToken: ['DELETE'],
   handlers: {
     GET: async ({ req, deps, user }) => {
       const role = await requireRole(deps, req.params.projectId, user.githubId, 'viewer');

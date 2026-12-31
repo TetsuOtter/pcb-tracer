@@ -43,6 +43,7 @@ export const boards: RouteDef = {
 export const board: RouteDef = {
   name: 'board',
   route: 'projects/{projectId}/boards/{boardId}',
+  noToken: ['DELETE'],
   handlers: {
     PATCH: async ({ req, deps, user }) => {
       const { projectId: p, boardId: b } = req.params;

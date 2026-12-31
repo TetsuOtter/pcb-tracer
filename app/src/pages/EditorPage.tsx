@@ -17,10 +17,10 @@ import { footprintError, type FullSpec } from '../editor/footprint';
 
 const TOOLS: Array<[Tool, string, string]> = [
   ['select', '選択', 'V'], ['trace', '配線', 'T'], ['via', 'ビア', 'A'], ['pad', 'ピン', 'P'], ['link', '結線', 'K'],
-  ['component', '部品', 'U'], ['paint', '色', 'C'], ['assign', 'ネット割当', 'N'], ['align', '位置合わせ', 'R'],
+  ['component', '部品', 'U'], ['paint', '色', 'C'], ['assign', 'ネット割当', 'N'], ['align', '位置合わせ', 'R'], ['note', 'メモ', 'M'],
 ];
 
-export function EditorPage({ src, pid, bid }: { src: DataSource; user: UserInfo; pid: string; bid: string }) {
+export function EditorPage({ src, user, pid, bid }: { src: DataSource; user: UserInfo; pid: string; bid: string }) {
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [err, setErr] = useState('');
   const host = useRef<HTMLDivElement>(null);
@@ -39,6 +39,7 @@ export function EditorPage({ src, pid, bid }: { src: DataSource; user: UserInfo;
         if (!alive || !host.current) return;
         setProject(p);
         engine = new Engine(host.current, store, board, src, pid);
+        engine.author = user.login;
         engine.onUi(bump);
         store.subscribe(bump);
         store.startPolling();
@@ -268,6 +269,7 @@ function RightPanel({ eng }: { eng: Engine }) {
     <div className="ed-right panel">
       <h4>選択中</h4>
       {sel ? <Props eng={eng} e={sel} /> : eng.selNet && st.get(eng.selNet, 'net') ? <NetProps eng={eng} n={st.get(eng.selNet, 'net')!} labels={memberInfo.get(eng.selNet)?.labels ?? []} /> : <div className="mut small">なし（部品・配線を押すと、つながっているもの全体が光ります）</div>}
+      <NotesSection eng={eng} />
       <h4 className="row-between">ネット {!ro && <button className="btn small" onClick={() => { const name = prompt('ネット名', '') ?? undefined; if (name === undefined) return; st.transact((w) => { const n = newNetEnt(st, name || undefined); w.put(n); eng.selNet = n.id; eng.sel = null; }); }}>＋</button>}</h4>
       <input className="filter" placeholder="名前・ピンで絞り込み" value={filter} onChange={(e) => setFilter(e.target.value)} />
       <div className="nets">
@@ -286,6 +288,32 @@ function RightPanel({ eng }: { eng: Engine }) {
         })}
       </div>
     </div>
+  );
+}
+
+function NotesSection({ eng }: { eng: Engine }) {
+  const notes = eng.store.all('note');
+  // id の先頭は作った時刻（newId）なので、id の逆順で新しいものが上に来る。
+  const open = notes.filter((n) => !n.data.resolved).sort((a, b) => b.id.localeCompare(a.id));
+  if (!notes.length) return null;
+  const set = (m: Engine['notesMode']) => { eng.notesMode = m; eng.request(); eng.emitUi(); };
+  return (
+    <>
+      <h4 className="row-between">メモ {open.length > 0 && <span className="badge">{open.length}</span>}
+        <select className="small" value={eng.notesMode} onChange={(e) => set(e.target.value as Engine['notesMode'])}>
+          <option value="open">未解決を表示</option><option value="all">全部表示</option><option value="none">隠す</option>
+        </select>
+      </h4>
+      <div className="notes">
+        {open.slice(0, 50).map((n) => (
+          <div key={n.id} className={'row' + (eng.sel === n.id ? ' sel' : '')} onClick={() => eng.showNote(n.id)}>
+            <span className="sw" style={{ background: n.data.color ?? '#ffb020' }} />
+            <span className="grow ell"><b className="small">{n.data.author}</b> <span className="small">{n.data.text.split('\n')[0]}</span></span>
+          </div>
+        ))}
+        {!open.length && <div className="mut small">未解決のメモはありません</div>}
+      </div>
+    </>
   );
 }
 
@@ -328,7 +356,7 @@ function Props({ eng, e }: { eng: Engine; e: AnyEnt }) {
         <option value="__new">＋ 新しいネット</option>
       </select></div>
   );
-  const name = { trace: '配線', via: 'ビア', pad: 'ピン', link: '結線（見えない区間）', component: '部品', net: 'ネット', photo: '写真' }[e.kind];
+  const name = { trace: '配線', via: 'ビア', pad: 'ピン', link: '結線（見えない区間）', component: '部品', net: 'ネット', photo: '写真', note: '吹き出しメモ' }[e.kind];
   return (
     <div>
       <div className="mut small">{name}</div>
@@ -364,6 +392,17 @@ function Props({ eng, e }: { eng: Engine; e: AnyEnt }) {
             <span className={'sw none' + (!e.data.tag ? ' on' : '')} onClick={() => !ro && put({ tag: null })}>×</span>
             {TAG_COLORS.map((c) => <span key={c} className={'sw' + (e.data.tag === c ? ' on' : '')} style={{ background: c }} onClick={() => !ro && put({ tag: c })} />)}
           </div></div>
+        </>
+      )}
+      {e.kind === 'note' && (
+        <>
+          <div className="mut small">{e.data.author}{e.data.ref && st.get(e.data.ref) ? ` ・ ${eng.displayLabel(st.get(e.data.ref)!) || st.get(e.data.ref)!.kind} について` : ''}</div>
+          <div className="field"><label>本文</label><textarea key={e.id + e.data.text} defaultValue={e.data.text} rows={6} disabled={ro} onBlur={(ev) => ev.target.value.trim() && ev.target.value !== e.data.text && put({ text: ev.target.value })} /></div>
+          {!ro && <div className="hstack wrap">
+            <button className="btn small" onClick={() => put({ resolved: !e.data.resolved })}>{e.data.resolved ? '未解決に戻す' : '✓ 解決'}</button>
+            <button className="btn small" onClick={() => { const t = prompt('返信'); if (t?.trim()) put({ text: `${e.data.text}\n— ${eng.author}: ${t.trim()}`, resolved: false }); }}>返信</button>
+          </div>}
+          <div className="mut small">吹き出しをドラッグで移動、Delete で削除。</div>
         </>
       )}
       {e.kind === 'component' && (

@@ -36,6 +36,21 @@ npm run typecheck
 
 プロジェクト一覧の「取り込み…」で、`*.bundle.json` と写真ファイルをまとめて選びます（写真は bundle の中の名前で対応づけます）。プロジェクトの「書き出し」で同じ形式の JSON を書き出せます。
 
+## AI・CLI から使う（`pcbt`）
+
+手元の AI（Claude Code など）やスクリプトから、基板の中身を読み、配線・結線・ビア・吹き出しメモを書けます（`cli/pcbt.mjs`。Node 18 以上だけで動く）。
+
+```sh
+curl -fsSO https://app.pcb-tracer.workers.dev/pcbt.mjs   # リポジトリがあれば cli/pcbt.mjs
+node pcbt.mjs login            # ブラウザが開く。確認コードを見比べて「許可」（権限・プロジェクト・期限はそこで選ぶ）
+node pcbt.mjs help
+```
+
+- **ログイン**: デバイスコード方式。CLI が `/api/cli/start` で確認コードを受け取り、人がブラウザ（GitHub でログイン済み）で承認すると、CLI の待ち合わせ（`/api/cli/poll`）にそのとき作ったトークンが返る。SSH 先などでは `--no-browser` で URL だけ出す。画面の「AI 連携」で作ったトークンを `pbpaste | node pcbt.mjs login --token` で入れることもできる
+- **トークン**: `pct_…`。`~/.config/pcb-tracer/config.json`（0600）に保存。サーバには SHA-256 だけを置く。権限（読み取りだけ／読み書き）・使えるプロジェクト・期限（1〜365 日）を決めて発行し、「AI 連携」でいつでも取り消せる。プロジェクトでの自分の権限を超えない。トークンでは、トークンの発行・メンバーの招待・プロジェクトや基板の削除はできない
+- **吹き出しメモ**: `node pcbt.mjs note <p> <b> --at X,Y --text …`（`--ref TP3` でピンなどを指せる）。画面ではツールバーの「メモ」（M）で置け、右の一覧から飛べる。解決・返信ができる
+- 書いたものは開いている画面にすぐ出る（同時編集と同じ仕組み）。座標は画面と同じ基板の座標
+
 ## API とローカル開発
 
 API は `api/`（Cloudflare Workers、TypeScript）。1 つの Worker が `/api/*`・`/auth/*` を処理し、それ以外は `app/dist` の静的ファイル（SPA）を返す。設定はルートの `wrangler.jsonc`、D1 の表は `migrations/`、D1・R2 そのものは `infra/`（Terraform。plan / apply は GitHub Actions から）。ルートの一覧と入出力は `shared/src/api.ts`、構成と本番の準備は [docs/infra.md](docs/infra.md)。

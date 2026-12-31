@@ -56,7 +56,7 @@ const LOCAL_HOST = /^(localhost|127\.0\.0\.1)(:\d+)?$/;
  * GitHub に渡す redirect_uri のオリジン。開発時は Vite（:5173）の proxy 越しに届き、Worker の URL は :8787 になるので、
  * 両方が localhost のときに限って X-Forwarded-Host を信じる（本番の Host は localhost にならない）。
  */
-export function publicOrigin(request: Request, url: URL): string {
+export function publicOrigin(request: { headers: Headers }, url: URL): string {
   const fwd = request.headers.get('x-forwarded-host');
   if (fwd && LOCAL_HOST.test(url.host) && LOCAL_HOST.test(fwd)) {
     const proto = request.headers.get('x-forwarded-proto') === 'https' ? 'https' : 'http';
