@@ -272,7 +272,10 @@ export class Engine {
 
   private draw() {
     const r = this.root.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
+    // 描く面の画素数を抑える（iPad の Web App はメモリが少ない。線と文字は 2 倍で十分きれい）
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const MAX_PX = 6e6;
+    if (r.width * r.height * dpr * dpr > MAX_PX) dpr = Math.sqrt(MAX_PX / Math.max(1, r.width * r.height));
     if (this.canvas.width !== Math.round(r.width * dpr) || this.canvas.height !== Math.round(r.height * dpr)) {
       this.canvas.width = Math.round(r.width * dpr);
       this.canvas.height = Math.round(r.height * dpr);

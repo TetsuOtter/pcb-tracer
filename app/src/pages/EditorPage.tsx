@@ -501,6 +501,12 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
 
 const PKG: Array<[FullSpec['kind'], string]> = [['qfp', 'QFP（4 辺）'], ['sop', 'SOP / SOIC / TSSOP（2 辺・表面実装）'], ['dip', 'DIP（2 列・挿入）'], ['sip', 'SIP / 抵抗アレイ（1 列）'], ['header', 'ピンヘッダ・コネクタ（格子）'], ['two', '2 端子（抵抗・コンデンサなど）']];
 
+/**
+ * タッチ端末（iPad）。開いたとたんにキーボードを出すと、画面の大きさが変わって描き直しが重なり、
+ * ホーム画面に追加した Web App（Safari よりメモリが少ない）では落ちることがあるので、自動で入力欄に入らない。
+ */
+const COARSE = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+
 function ComponentDialog({ eng }: { eng: Engine }) {
   const [ref, setRef] = useState('');
   const [value, setValue] = useState('');
@@ -512,7 +518,7 @@ function ComponentDialog({ eng }: { eng: Engine }) {
   const err = !ref.trim() ? '部品番号を入れてください' : footprintError(spec);
   return (
     <Modal title="部品を置く" onClose={() => eng.setTool('select')}>
-      <div className="field"><label>部品番号</label><input autoFocus value={ref} onChange={(e) => setRef(e.target.value)} placeholder="例: IC1" /></div>
+      <div className="field"><label>部品番号</label><input autoFocus={!COARSE} value={ref} onChange={(e) => setRef(e.target.value)} placeholder="例: IC1" /></div>
       <div className="field"><label>型番</label><input value={value} onChange={(e) => setValue(e.target.value)} placeholder="例: μPD72002" /></div>
       <div className="field"><label>形</label><select value={kind} onChange={(e) => setKind(e.target.value as FullSpec['kind'])}>{PKG.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></div>
       {kind !== 'two' && <div className="field"><label>ピン数</label><input type="number" min={1} value={pins} onChange={(e) => setPins(+e.target.value)} /></div>}
