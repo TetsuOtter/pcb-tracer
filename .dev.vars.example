@@ -1,0 +1,8 @@
+# wrangler dev が読むローカル用の変数。`cp .dev.vars.example .dev.vars`（npm run dev が無ければ作る）。
+# DEV_AUTH=1 で /auth/dev-login?login=<名前> が使える（localhost からの要求のときだけ効く）。
+DEV_AUTH=1
+# 本物の GitHub ログインを試すときだけ、callback が http://localhost:5173/auth/callback の OAuth App を作って入れる。
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=
+# 空なら開発用の固定鍵を使う（DEV_AUTH が効くときだけ）。
+SIGNING_KEY=

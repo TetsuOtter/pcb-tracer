@@ -1,0 +1,521 @@
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import type { BoardMeta, Confidence, Layer, PhotoData, ProjectDetail, UserInfo, ViewSide } from '@pcb-tracer/shared';
+import { CONFIDENCES, LIMITS } from '@pcb-tracer/shared';
+import type { DataSource } from '../data/source';
+import { BoardStore, type AnyEnt, type Ent } from '../data/board-store';
+import { newId } from '../data/ids';
+import { download } from '../data/bundle';
+import { compressImage } from '../data/compress';
+import { detectBoard, type Rect } from '../data/crop';
+import { CropDialog, type CropChoice } from './CropDialog';
+import { Engine, type Tool } from '../editor/engine';
+import * as G from '../editor/geom';
+import { TAG_COLORS, mergeNets, netMembers, netOf, newNetEnt, pruneEmptyNets } from '../editor/model';
+import { drawKnownLinks, exportNetlist, importNetlist, parseNetlist, type ImportResult } from '../editor/netlist';
+import { footprintError, type FullSpec } from '../editor/footprint';
+
+const TOOLS: Array<[Tool, string, string]> = [
+  ['select', '選択', 'V'], ['trace', '配線', 'T'], ['via', 'ビア', 'A'], ['pad', 'ピン', 'P'], ['link', '結線', 'K'],
+  ['component', '部品', 'U'], ['paint', '色', 'C'], ['assign', 'ネット割当', 'N'], ['align', '位置合わせ', 'R'],
+];
+
+export function EditorPage({ src, pid, bid }: { src: DataSource; user: UserInfo; pid: string; bid: string }) {
+  const [project, setProject] = useState<ProjectDetail | null>(null);
+  const [err, setErr] = useState('');
+  const host = useRef<HTMLDivElement>(null);
+  const [eng, setEng] = useState<Engine | null>(null);
+  const [, bump] = useReducer((x: number) => x + 1, 0);
+
+  useEffect(() => {
+    let alive = true, engine: Engine | null = null, store: BoardStore | null = null;
+    (async () => {
+      try {
+        const p = await src.getProject(pid);
+        const board = p.boards.find((b) => b.id === bid);
+        if (!board) throw new Error('基板が見つかりません');
+        store = new BoardStore(src, pid, bid, p.role === 'viewer');
+        await store.load();
+        if (!alive || !host.current) return;
+        setProject(p);
+        engine = new Engine(host.current, store, board, src, pid);
+        engine.onUi(bump);
+        store.subscribe(bump);
+        store.startPolling();
+        setEng(engine);
+      } catch (e) { setErr((e as Error).message); }
+    })();
+    const beforeUnload = (e: BeforeUnloadEvent) => { if (store?.hasUnsaved()) { void store.flush(); e.preventDefault(); } };
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => {
+      alive = false;
+      window.removeEventListener('beforeunload', beforeUnload);
+      void store?.flush();
+      store?.stopPolling();
+      engine?.destroy();
+    };
+  }, [pid, bid]);
+
+  const board = project?.boards.find((b) => b.id === bid);
+  return (
+    <div className="editor">
+      {eng && board && project ? <TopBar eng={eng} project={project} board={board} src={src} pid={pid} onBoard={(b) => { eng.board = b; setProject({ ...project, boards: project.boards.map((x) => (x.id === b.id ? b : x)) }); }} /> : <div className="ed-top"><a className="btn small" href={`#/p/${pid}`}>← 戻る</a>{err && <span className="error">{err}</span>}</div>}
+      <div className="ed-body">
+        {eng && <LeftPanel eng={eng} src={src} pid={pid} bid={bid} />}
+        <div className="ed-vp-wrap">
+          <div ref={host} className="vp-host" />
+          {eng && <Overlay eng={eng} />}
+        </div>
+        {eng && <RightPanel eng={eng} />}
+      </div>
+      {eng && <StatusBar eng={eng} />}
+    </div>
+  );
+}
+
+/* ================= 上のバー ================= */
+function TopBar({ eng, project, board, src, pid, onBoard }: { eng: Engine; project: ProjectDetail; board: BoardMeta; src: DataSource; pid: string; onBoard: (b: BoardMeta) => void }) {
+  const [dlg, setDlg] = useState<'' | 'netlist' | 'layers' | 'help'>('');
+  const ro = eng.readonly;
+  return (
+    <div className="ed-top">
+      <a className="btn small" href={`#/p/${pid}`} title="プロジェクトへ">←</a>
+      <select className="board-sel" value={board.id} onChange={(e) => { location.hash = `/p/${pid}/b/${e.target.value}`; }}>
+        {project.boards.map((b) => <option key={b.id} value={b.id}>{project.name} / {b.name}</option>)}
+      </select>
+      <div className="tools">
+        {TOOLS.filter(([t]) => !ro || t === 'select').map(([t, label, key]) => (
+          <button key={t} className={'btn tool' + (eng.tool === t ? ' on' : '')} title={`${label} (${key})`}
+            onClick={() => { if (t === 'component') { eng.setTool('component'); } else eng.setTool(t); }}>{label}</button>
+        ))}
+      </div>
+      <select className="layer-sel" value={eng.activeLayer} title="描く層 (L)" onChange={(e) => { eng.activeLayer = e.target.value; eng.request(); eng.emitUi(); }}>
+        {board.layers.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+      </select>
+      <div className="pal">
+        {TAG_COLORS.map((c, i) => <span key={c} className={'sw' + (c === eng.paintColor ? ' on' : '')} style={{ background: c }} title={`色 ${(i + 1) % 10}`} onClick={() => { eng.paintColor = c; if (eng.tool !== 'paint') eng.setTool('paint'); eng.emitUi(); }} />)}
+      </div>
+      {!ro && <><button className="btn small" disabled={!eng.store.canUndo()} onClick={() => eng.store.undo()} title="元に戻す (⌘Z)">↶</button>
+        <button className="btn small" disabled={!eng.store.canRedo()} onClick={() => eng.store.redo()} title="やり直し (⇧⌘Z)">↷</button></>}
+      <span className="grow" />
+      <button className="btn small" onClick={() => setDlg('netlist')}>ネットリスト</button>
+      {!ro && <button className="btn small" onClick={() => setDlg('layers')}>層の構成</button>}
+      <button className="btn small" onClick={() => setDlg('help')}>？</button>
+      {dlg === 'netlist' && <NetlistDialog eng={eng} board={board} onClose={() => setDlg('')} />}
+      {dlg === 'layers' && <LayersDialog board={board} onClose={() => setDlg('')} onSave={async (layers) => { const b = await src.updateBoard(pid, board.id, { layers }); onBoard(b); setDlg(''); }} />}
+      {dlg === 'help' && <HelpDialog onClose={() => setDlg('')} />}
+      {eng.tool === 'component' && !eng.comp && !ro && <ComponentDialog eng={eng} />}
+    </div>
+  );
+}
+
+/* ================= 左：写真・層 ================= */
+function LeftPanel({ eng, src, pid, bid }: { eng: Engine; src: DataSource; pid: string; bid: string }) {
+  const [busy, setBusy] = useState('');
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [pendingFiles, setPendingFiles] = useState<File[] | null>(null);
+  const [cropReq, setCropReq] = useState<null | { url: string; imgW: number; imgH: number; auto: Rect; name: string; index: number; count: number; resolve: (c: CropChoice) => void }>(null);
+  const photos = eng.photos();
+  const ro = eng.readonly;
+  const active = eng.activePhoto ? eng.store.get(eng.activePhoto, 'photo') : undefined;
+
+  async function addPhotos(files: File[], side: ViewSide) {
+    setPendingFiles(null);
+    const r = eng.root.getBoundingClientRect();
+    let order = photos.length ? Math.max(...photos.map((p) => p.data.order)) + 1 : 0;
+    let restAuto = false;
+    for (const [fi, f] of files.entries()) {
+      let bmp: ImageBitmap | null = null;
+      try {
+        if (!/^image\/(jpeg|png|webp|gif|bmp|tiff|avif)$/.test(f.type)) throw new Error('JPEG・PNG・WebP などの画像にしてください（HEIC は不可）');
+        setBusy(`基板を探しています: ${f.name}`);
+        bmp = await createImageBitmap(f, { imageOrientation: 'from-image' });
+        const auto = await detectBoard(bmp);
+        let rect: Rect | undefined = auto;
+        if (!restAuto) {
+          const url = URL.createObjectURL(f);
+          const choice = await new Promise<CropChoice>((resolve) => setCropReq({ url, imgW: bmp!.width, imgH: bmp!.height, auto, name: f.name, index: fi, count: files.length, resolve }));
+          setCropReq(null);
+          URL.revokeObjectURL(url);
+          if (choice.kind === 'cancel') { bmp.close(); continue; }
+          if (choice.kind === 'full') rect = undefined;
+          else { rect = choice.rect; restAuto = choice.restAuto; }
+        }
+        setBusy(`圧縮中: ${f.name}`);
+        const c = await compressImage(f, rect, bmp);
+        bmp.close(); bmp = null;
+        if (c.blob.size > LIMITS.maxPhotoBytes) throw new Error(`大きすぎます（${(LIMITS.maxPhotoBytes / 1048576).toFixed(0)} MB まで）`);
+        const { w, h } = c;
+        setBusy(`アップロード中: ${f.name}（${mb(c.before)} → ${mb(c.after)}）`);
+        const id = newId('ph');
+        const blobKey = await src.uploadPhoto(pid, bid, id, c.blob);
+        // 画面中央に、幅が画面の 6 割になる大きさで置く。裏は表から透かした向き（左右反転）。
+        const s = (r.width * 0.6) / eng.view.s / w;
+        const ctr = eng.s2w(r.width / 2, r.height / 2);
+        let H = G.mul(G.translate(ctr[0] - (w * s) / 2, ctr[1] - (h * s) / 2), G.scale(s));
+        if (side === 'bottom') H = G.mul(H, G.mul(G.translate(w, 0), G.MIRROR_X));
+        const data: PhotoData = { name: f.name, blobKey, side, w, h, H: G.normalize(H), pairs: [], alignMode: 'auto', mirrored: side === 'bottom', opacity: 1, visible: true, order: order++ };
+        eng.store.transact((wr) => wr.put({ id, kind: 'photo', data }));
+        eng.activePhoto = id;
+      } catch (e) { bmp?.close(); eng.toast(`${f.name}: ${(e as Error).message}`); }
+    }
+    setBusy('');
+    if (photos.length) eng.setTool('align');
+    else eng.fit();
+  }
+
+  const upd = (ph: Ent<'photo'>, patch: Partial<PhotoData>, refit = false) => eng.updatePhoto(ph, patch, refit);
+
+  return (
+    <div className="ed-left panel">
+      <h4>写真 <span className="mut">（上ほど手前）</span></h4>
+      {photos.map((ph, i) => (
+        <div key={ph.id} className={'row' + (ph.id === eng.activePhoto ? ' sel' : '')} onClick={() => { eng.activePhoto = ph.id; eng.emitUi(); eng.request(); }}>
+          <input type="checkbox" checked={ph.data.visible} disabled={ro} onClick={(e) => e.stopPropagation()} onChange={(e) => upd(ph, { visible: e.target.checked })} title="表示" />
+          <span className="grow ell" title={ph.data.name}>{eng.solo === ph.id ? '▶ ' : ''}{ph.data.name}</span>
+          <span className="chip" title="どちら側から撮った写真か" onClick={(e) => { e.stopPropagation(); if (!ro) upd(ph, { side: ph.data.side === 'top' ? 'bottom' : 'top' }); }}>{ph.data.side === 'top' ? '表' : '裏'}</span>
+          <input type="range" min={0} max={1} step={0.05} value={ph.data.opacity} disabled={ro} onClick={(e) => e.stopPropagation()} onChange={(e) => upd(ph, { opacity: +e.target.value })} title="不透明度" />
+          <button className="icon" title="1 枚だけ表示" onClick={(e) => { e.stopPropagation(); eng.setSolo(eng.solo === ph.id ? null : ph.id); }}>◉</button>
+          {!ro && i > 0 && <button className="icon" title="手前へ" onClick={(e) => { e.stopPropagation(); const prev = photos[i - 1]; eng.store.transact((w) => { w.put({ ...ph, data: { ...ph.data, order: prev.data.order } }); w.put({ ...prev, data: { ...prev.data, order: ph.data.order } }); }); }}>▲</button>}
+        </div>
+      ))}
+      {!photos.length && <div className="mut small">まだ写真がありません。</div>}
+      <div className="hstack wrap">
+        {!ro && <button className="btn small" onClick={() => fileRef.current?.click()}>写真を追加</button>}
+        <button className="btn small" onClick={() => eng.setSolo(null)}>全部表示</button>
+        <button className="btn small" onClick={() => eng.cycleSolo(-1)}>◀</button>
+        <button className="btn small" onClick={() => eng.cycleSolo(1)}>▶</button>
+      </div>
+      <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(e) => { if (e.target.files?.length) setPendingFiles([...e.target.files]); e.target.value = ''; }} />
+      {pendingFiles && (
+        <div className="note">
+          {pendingFiles.length} 枚をどちら側の写真として追加しますか？
+          <div className="hstack"><button className="btn small primary" onClick={() => void addPhotos(pendingFiles, 'top')}>表（部品面）</button>
+            <button className="btn small primary" onClick={() => void addPhotos(pendingFiles, 'bottom')}>裏（はんだ面）</button>
+            <button className="btn small" onClick={() => setPendingFiles(null)}>やめる</button></div>
+        </div>
+      )}
+      {busy && <div className="note">{busy}</div>}
+      {cropReq && <CropDialog {...cropReq} onDone={cropReq.resolve} />}
+      {active && !ro && (
+        <details className="photo-detail" open={eng.tool === 'align'}>
+          <summary>位置合わせ：{active.data.name}</summary>
+          <div className="mut small">「位置合わせ」ツールで、① 位置の分かっている点（ビア・ピン、または他の写真で見えている点）を押し、② この写真の上で同じ点を押します。2〜3 組で回転・拡大、4 組以上で斜め写真の歪みまで合わせます。キーボードでは矢印・[ ]・- = で微調整できます。</div>
+          <div className="field"><label>方式</label>
+            <select value={active.data.alignMode} onChange={(e) => upd(active, { alignMode: e.target.value as PhotoData['alignMode'] }, true)}>
+              <option value="auto">自動</option><option value="sim">相似</option><option value="affine">アフィン</option><option value="homo">射影</option>
+            </select></div>
+          {active.data.pairs.map((p, i) => {
+            const e = G.dist(p.world, G.apply(active.data.H, p.px[0], p.px[1]));
+            return <div key={i} className="row"><span className="grow">#{i + 1} 誤差 {e.toFixed(1)}</span><button className="icon" onClick={() => upd(active, { pairs: active.data.pairs.filter((_, j) => j !== i) }, true)}>✕</button></div>;
+          })}
+          <div className="hstack wrap">
+            <button className="btn small" onClick={() => eng.setTool('align')}>位置合わせを始める</button>
+            <button className="btn small" onClick={() => { const r = eng.root.getBoundingClientRect(); const c = eng.s2w(r.width / 2, r.height / 2); upd(active, { mirrored: !active.data.mirrored, H: G.normalize(G.mul(G.about(c, G.MIRROR_X), active.data.H)) }); }}>左右反転</button>
+            <button className="btn small" onClick={() => eng.nudgePhoto(G.rotate(Math.PI / 2))}>90° 回転</button>
+            <button className="btn small" onClick={() => { if (confirm('対応点を全部消します（位置はそのまま）')) upd(active, { pairs: [] }); }}>対応点を消す</button>
+            <button className="btn small danger" onClick={() => { if (confirm(`写真「${active.data.name}」を削除します`)) { eng.store.transact((w) => w.remove(active.id)); eng.activePhoto = null; } }}>削除</button>
+          </div>
+        </details>
+      )}
+      <h4>層</h4>
+      {eng.board.layers.map((l) => (
+        <div key={l.id} className={'row' + (eng.activeLayer === l.id ? ' sel' : '')} onClick={() => { eng.activeLayer = l.id; eng.request(); eng.emitUi(); }}>
+          <input type="checkbox" checked={!eng.hiddenLayers.has(l.id)} onClick={(e) => e.stopPropagation()} onChange={(e) => { if (e.target.checked) eng.hiddenLayers.delete(l.id); else eng.hiddenLayers.add(l.id); eng.request(); eng.emitUi(); }} />
+          <span className="sw" style={{ background: l.color }} />
+          <span className="grow">{l.name}</span>
+          <span className="mut small">{l.side === 'top' ? '実線' : l.side === 'bottom' ? '破線' : '点線'}</span>
+        </div>
+      ))}
+      <label className="small"><input type="checkbox" checked={eng.dimOtherLayers} onChange={(e) => { eng.dimOtherLayers = e.target.checked; eng.request(); eng.emitUi(); }} /> 描く層以外を薄く</label>
+    </div>
+  );
+}
+
+const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
+
+/* ================= 右：選択中・ネット ================= */
+function RightPanel({ eng }: { eng: Engine }) {
+  const [filter, setFilter] = useState('');
+  const st = eng.store, ro = eng.readonly;
+  const sel = eng.sel ? st.get(eng.sel) : undefined;
+  const nets = st.all('net');
+  const memberInfo = useMemo(() => {
+    const m = new Map<string, { count: number; labels: string[] }>();
+    for (const e of st.values()) {
+      const n = netOf(e);
+      if (!n) continue;
+      const x = m.get(n) ?? m.set(n, { count: 0, labels: [] }).get(n)!;
+      x.count++;
+      const l = eng.displayLabel(e);
+      if (l) x.labels.push(l);
+    }
+    return m;
+  }, [st.version]);
+  const f = filter.toLowerCase();
+  const shown = nets.filter((n) => !f || n.data.name.toLowerCase().includes(f) || memberInfo.get(n.id)?.labels.some((l) => l.toLowerCase().includes(f)))
+    .sort((a, b) => a.data.name.localeCompare(b.data.name, 'ja', { numeric: true }));
+
+  return (
+    <div className="ed-right panel">
+      <h4>選択中</h4>
+      {sel ? <Props eng={eng} e={sel} /> : eng.selNet && st.get(eng.selNet, 'net') ? <NetProps eng={eng} n={st.get(eng.selNet, 'net')!} labels={memberInfo.get(eng.selNet)?.labels ?? []} /> : <div className="mut small">なし（部品・配線を押すと、つながっているもの全体が光ります）</div>}
+      <h4 className="row-between">ネット {!ro && <button className="btn small" onClick={() => { const name = prompt('ネット名', '') ?? undefined; if (name === undefined) return; st.transact((w) => { const n = newNetEnt(st, name || undefined); w.put(n); eng.selNet = n.id; eng.sel = null; }); }}>＋</button>}</h4>
+      <input className="filter" placeholder="名前・ピンで絞り込み" value={filter} onChange={(e) => setFilter(e.target.value)} />
+      <div className="nets">
+        {shown.map((n) => {
+          const info = memberInfo.get(n.id);
+          return (
+            <div key={n.id} className={'row' + (eng.selNet === n.id ? ' sel' : '')}
+              onClick={() => { eng.selNet = eng.selNet === n.id ? null : n.id; eng.sel = null; eng.request(); eng.emitUi(); }}
+              onDoubleClick={() => eng.zoomToNet(n.id)}
+              onMouseEnter={() => { eng.hover = { net: n.id, id: null }; eng.request(); }}
+              onMouseLeave={() => { eng.hover = { net: null, id: null }; eng.request(); }}>
+              <span className="sw" style={{ background: n.data.color }} />
+              <span className="grow ell"><b>{n.data.name}</b> <span className="mut small">{n.data.conf}</span><br /><span className="mut small">{info?.labels.slice(0, 6).join(', ') || `${info?.count ?? 0} 個`}</span></span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function NetProps({ eng, n, labels }: { eng: Engine; n: Ent<'net'>; labels: string[] }) {
+  const st = eng.store, ro = eng.readonly;
+  const set = (patch: Partial<Ent<'net'>['data']>) => st.transact((w) => w.put({ ...n, data: { ...n.data, ...patch } }));
+  return (
+    <div>
+      <div className="field"><label>名前</label><input defaultValue={n.data.name} key={n.id + n.data.name} disabled={ro} onBlur={(e) => e.target.value !== n.data.name && set({ name: e.target.value })} /></div>
+      <div className="field"><label>色</label><input type="color" value={n.data.color} disabled={ro} onChange={(e) => set({ color: e.target.value })} /></div>
+      <div className="field"><label>確度</label><select value={n.data.conf} disabled={ro} onChange={(e) => set({ conf: e.target.value as Confidence })}>{CONFIDENCES.map((c) => <option key={c} value={c}>{c || '（未設定）'}</option>)}</select></div>
+      <div className="field"><label>メモ</label><textarea defaultValue={n.data.note} key={n.id + 'note'} rows={3} disabled={ro} onBlur={(e) => e.target.value !== n.data.note && set({ note: e.target.value })} /></div>
+      <div className="mut small">部品: {labels.join(', ') || '（名前付きのピンなし）'}</div>
+      <div className="hstack wrap">
+        <button className="btn small" onClick={() => eng.zoomToNet(n.id)}>表示</button>
+        {!ro && <button className="btn small" onClick={() => { const k = drawKnownLinks(st, n.id); eng.toast(k ? `結線を ${k} 本引きました` : 'つながっていない部分はありません'); }}>未接続を結線</button>}
+        {!ro && <button className="btn small" onClick={() => { const t = prompt('統合先のネット名'); const k = st.all('net').find((x) => x.data.name === t); if (!k) { if (t) alert('見つかりません'); return; } st.transact((w) => mergeNets(st, w, k.id, n.id)); eng.selNet = k.id; }}>別ネットに統合</button>}
+        {!ro && <button className="btn small danger" onClick={() => { if (!confirm(`ネット「${n.data.name}」を削除します（配線などは残り、ネット未割当になります）`)) return; st.transact((w) => { for (const e of netMembers(st, n.id)) w.put({ ...e, data: { ...e.data, net: null } } as AnyEnt); w.remove(n.id); }); eng.selNet = null; }}>削除</button>}
+      </div>
+    </div>
+  );
+}
+
+function Props({ eng, e }: { eng: Engine; e: AnyEnt }) {
+  const st = eng.store, ro = eng.readonly;
+  const put = (data: object) => st.transact((w) => w.put({ ...e, data: { ...e.data, ...data } } as AnyEnt));
+  const netSel = (e.kind === 'trace' || e.kind === 'via' || e.kind === 'pad' || e.kind === 'link') && (
+    <div className="field"><label>ネット</label>
+      <select value={e.data.net ?? ''} disabled={ro} onChange={(ev) => {
+        const v = ev.target.value;
+        st.transact((w) => {
+          let id: string | null = v || null;
+          if (v === '__new') { const n = newNetEnt(st, prompt('ネット名', '') || undefined); w.put(n); id = n.id; }
+          w.put({ ...e, data: { ...e.data, net: id } } as AnyEnt);
+          pruneEmptyNets(st, w);
+        });
+      }}>
+        <option value="">（なし）</option>
+        {st.all('net').sort((a, b) => a.data.name.localeCompare(b.data.name, 'ja', { numeric: true })).map((n) => <option key={n.id} value={n.id}>{n.data.name}</option>)}
+        <option value="__new">＋ 新しいネット</option>
+      </select></div>
+  );
+  const name = { trace: '配線', via: 'ビア', pad: 'ピン', link: '結線（見えない区間）', component: '部品', net: 'ネット', photo: '写真' }[e.kind];
+  return (
+    <div>
+      <div className="mut small">{name}</div>
+      {(e.kind === 'via' || e.kind === 'pad') && !(e.kind === 'pad' && e.data.comp) && (
+        <div className="field"><label>名前</label><input key={e.id} defaultValue={e.data.label} placeholder="例: IC1-50 /CS0" disabled={ro} onBlur={(ev) => ev.target.value.trim() !== e.data.label && put({ label: ev.target.value.trim() })} /></div>
+      )}
+      {e.kind === 'pad' && e.data.comp && <div className="field"><label>ピン</label><span>{eng.displayLabel(e)}</span></div>}
+      {netSel}
+      {e.kind === 'trace' && (
+        <div className="field"><label>層</label><select value={e.data.layer} disabled={ro} onChange={(ev) => put({ layer: ev.target.value })}>{eng.board.layers.map((l: Layer) => <option key={l.id} value={l.id}>{l.name}</option>)}</select></div>
+      )}
+      {e.kind === 'via' && eng.board.layers.length > 2 && (
+        <div className="field"><label>層</label>
+          <select value={e.data.fromLayer ?? ''} disabled={ro} onChange={(ev) => put({ fromLayer: ev.target.value || null })}><option value="">貫通</option>{eng.board.layers.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}</select>
+          〜<select value={e.data.toLayer ?? ''} disabled={ro} onChange={(ev) => put({ toLayer: ev.target.value || null })}><option value="">貫通</option>{eng.board.layers.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}</select></div>
+      )}
+      {e.kind === 'pad' && (
+        <div className="field"><label>種類</label><select value={e.data.layer ?? ''} disabled={ro} onChange={(ev) => put({ layer: ev.target.value || null })}><option value="">スルーホール</option>{eng.board.layers.filter((l) => l.side !== 'inner').map((l) => <option key={l.id} value={l.id}>表面実装（{l.name}）</option>)}</select></div>
+      )}
+      {e.kind === 'link' && (
+        <div className="field"><label>根拠</label><select value={e.data.conf} disabled={ro} onChange={(ev) => put({ conf: ev.target.value })}>{CONFIDENCES.map((c) => <option key={c} value={c}>{c || '（未設定）'}</option>)}</select></div>
+      )}
+      {(e.kind === 'via' || e.kind === 'pad') && (
+        <>
+          <div className="field"><label>大きさ</label><input type="range" min={2} max={60} step={0.5} value={e.data.r ?? eng.defaultR(e)} disabled={ro} onChange={(ev) => put({ r: +ev.target.value })} /></div>
+          <div className="field"><label>色</label><div className="pal">
+            <span className={'sw none' + (!e.data.tag ? ' on' : '')} onClick={() => !ro && put({ tag: null })}>×</span>
+            {TAG_COLORS.map((c) => <span key={c} className={'sw' + (e.data.tag === c ? ' on' : '')} style={{ background: c }} onClick={() => !ro && put({ tag: c })} />)}
+          </div></div>
+        </>
+      )}
+      {e.kind === 'component' && (
+        <>
+          <div className="field"><label>部品番号</label><input key={e.id} defaultValue={e.data.ref} disabled={ro} onBlur={(ev) => ev.target.value.trim() && ev.target.value.trim() !== e.data.ref && put({ ref: ev.target.value.trim() })} /></div>
+          <div className="field"><label>型番</label><input key={e.id + 'v'} defaultValue={e.data.value} disabled={ro} onBlur={(ev) => ev.target.value !== e.data.value && put({ value: ev.target.value })} /></div>
+          <div className="mut small">{e.data.footprint.kind.toUpperCase()} {e.data.footprint.pins} ピン{e.data.place.mirror ? '・裏面実装' : ''}</div>
+          {!ro && <div className="hstack wrap">
+            <button className="btn small" onClick={() => eng.relayoutComponent(e.id, { ...e.data.place, angle: e.data.place.angle + Math.PI / 2 })}>90° 回す</button>
+            <button className="btn small" onClick={() => eng.relayoutComponent(e.id, { ...e.data.place, scale: e.data.place.scale * 1.01 })}>少し大きく</button>
+            <button className="btn small" onClick={() => eng.relayoutComponent(e.id, { ...e.data.place, scale: e.data.place.scale / 1.01 })}>少し小さく</button>
+          </div>}
+        </>
+      )}
+      {'note' in e.data && <div className="field"><label>メモ</label><textarea key={e.id + 'n'} rows={2} defaultValue={(e.data as { note: string }).note} disabled={ro} onBlur={(ev) => put({ note: ev.target.value })} /></div>}
+      <div className="hstack wrap">
+        {netOf(e) && <button className="btn small" onClick={() => { eng.selNet = netOf(e); eng.sel = null; eng.emitUi(); eng.request(); }}>ネットを表示</button>}
+        {e.kind === 'pad' && e.data.comp && <button className="btn small" onClick={() => { eng.sel = e.data.comp; eng.emitUi(); eng.request(); }}>部品を選択</button>}
+        {!ro && !(e.kind === 'pad' && e.data.comp) && <button className="btn small danger" onClick={() => eng.deleteSelected()}>削除</button>}
+      </div>
+    </div>
+  );
+}
+
+/* ================= 画面上の操作ボタン（タッチ・Pencil 用） ================= */
+function Overlay({ eng }: { eng: Engine }) {
+  const busy = eng.trace || eng.linkStart || eng.comp || eng.alignPend;
+  const prompt = eng.comp ? `押す場所：${eng.compPrompt()}` : eng.alignPend ? 'この写真の上で、同じ点を押してください' : eng.linkStart ? '結線のもう一方の端（ビア・ピン・配線の頂点）を押してください' : eng.trace ? 'ビア・ピン・配線に着くと自動で確定します' : '';
+  return (
+    <>
+      {prompt && <div className="hint-bubble">{prompt}</div>}
+      {eng.message && <div className="toast">{eng.message}</div>}
+      <div className="actionbar">
+        {busy && <button className="btn" onClick={() => (eng.trace ? eng.finishTrace(null) : eng.cancel())}>{eng.trace ? '確定' : '完了'}</button>}
+        {(eng.trace || eng.comp?.clicks.length) && <button className="btn" onClick={() => eng.backstep()}>1 点戻す</button>}
+        {busy && <button className="btn" onClick={() => eng.cancel()}>取消</button>}
+        {!eng.readonly && <button className="btn" onClick={() => eng.store.undo()} disabled={!eng.store.canUndo()}>↶</button>}
+        <button className="btn" onClick={() => eng.cycleLayer()} title="描く層を切り替え">{eng.layerOf(eng.activeLayer)?.name ?? '層'}</button>
+        <button className="btn" onClick={() => eng.cycleSolo(-1)}>◀写真</button>
+        <button className="btn" onClick={() => eng.cycleSolo(1)}>写真▶</button>
+        <button className="btn" onPointerDown={() => eng.setPeek(true)} onPointerUp={() => eng.setPeek(false)} onPointerLeave={() => eng.setPeek(false)} disabled={!eng.prevSolo || !eng.solo}>見比べ</button>
+        <button className="btn" onClick={() => eng.fit()}>全体</button>
+        {eng.sel && !eng.readonly && <button className="btn danger" onClick={() => eng.deleteSelected()}>削除</button>}
+      </div>
+    </>
+  );
+}
+
+function StatusBar({ eng }: { eng: Engine }) {
+  const st = eng.store;
+  const sync = { idle: '保存済み', saving: '保存中…', error: '保存に失敗（再試行します）', offline: '接続できません' }[st.syncState];
+  return (
+    <div className="ed-status">
+      <span>倍率 {(eng.view.s * 100).toFixed(0)}%</span>
+      <span>x {eng.cursorWorld[0].toFixed(0)} y {eng.cursorWorld[1].toFixed(0)}</span>
+      {eng.penMode && <span title="Pencil を使ったので、指は画面移動と選択だけにしています">✏️ Pencil モード <button className="link" onClick={() => { eng.penMode = false; eng.emitUi(); }}>解除</button></span>}
+      {eng.readonly && <span className="badge">閲覧のみ</span>}
+      <span className="grow" />
+      <span className={st.syncState === 'error' || st.syncState === 'offline' ? 'error' : 'mut'} title={st.syncError}>{sync}</span>
+    </div>
+  );
+}
+
+/* ================= ダイアログ ================= */
+function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+  return (
+    <div className="modal-bg" onPointerDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="modal"><div className="row-between"><h3>{title}</h3><button className="icon" onClick={onClose}>✕</button></div>{children}</div>
+    </div>
+  );
+}
+
+const PKG: Array<[FullSpec['kind'], string]> = [['qfp', 'QFP（4 辺）'], ['sop', 'SOP / SOIC / TSSOP（2 辺・表面実装）'], ['dip', 'DIP（2 列・挿入）'], ['sip', 'SIP / 抵抗アレイ（1 列）'], ['header', 'ピンヘッダ・コネクタ（格子）'], ['two', '2 端子（抵抗・コンデンサなど）']];
+
+function ComponentDialog({ eng }: { eng: Engine }) {
+  const [ref, setRef] = useState('');
+  const [value, setValue] = useState('');
+  const [kind, setKind] = useState<FullSpec['kind']>('qfp');
+  const [pins, setPins] = useState(44);
+  const [cols, setCols] = useState(8);
+  const [rowNames, setRowNames] = useState('');
+  const spec: FullSpec = { kind, pins: kind === 'two' ? 2 : pins, cols: kind === 'header' ? cols : undefined, pitch: 1, span: 1, numbering: rowNames ? 'rows' : 'zigzag', rowNames: rowNames ? rowNames.split(/[,\s]+/).filter(Boolean) : undefined };
+  const err = !ref.trim() ? '部品番号を入れてください' : footprintError(spec);
+  return (
+    <Modal title="部品を置く" onClose={() => eng.setTool('select')}>
+      <div className="field"><label>部品番号</label><input autoFocus value={ref} onChange={(e) => setRef(e.target.value)} placeholder="例: IC1" /></div>
+      <div className="field"><label>型番</label><input value={value} onChange={(e) => setValue(e.target.value)} placeholder="例: μPD72002" /></div>
+      <div className="field"><label>形</label><select value={kind} onChange={(e) => setKind(e.target.value as FullSpec['kind'])}>{PKG.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></div>
+      {kind !== 'two' && <div className="field"><label>ピン数</label><input type="number" min={1} value={pins} onChange={(e) => setPins(+e.target.value)} /></div>}
+      {kind === 'header' && <>
+        <div className="field"><label>1 列のピン数</label><input type="number" min={1} value={cols} onChange={(e) => setCols(+e.target.value)} /></div>
+        <div className="field"><label>列の名前</label><input value={rowNames} onChange={(e) => setRowNames(e.target.value)} placeholder="例: A,B（空欄なら 1,2 が列をまたぐ番号）" /></div>
+      </>}
+      <div className="mut small">置き方：写真の上で ① 1 番ピン、② 1 列目の最後のピン、③（2 列以上なら）反対側の列のピン、の順に押します。ピンの間隔・向き・表裏（裏面実装なら左右反転）はこの 3 点から決まります。</div>
+      {err && <div className="error small">{err}</div>}
+      <div className="hstack"><button className="btn primary" disabled={!!err} onClick={() => eng.startComponent(ref.trim(), value.trim(), spec)}>写真の上で置く</button></div>
+    </Modal>
+  );
+}
+
+function NetlistDialog({ eng, board, onClose }: { eng: Engine; board: BoardMeta; onClose: () => void }) {
+  const [res, setRes] = useState<ImportResult | null>(null);
+  const [err, setErr] = useState('');
+  const ro = eng.readonly;
+  return (
+    <Modal title="ネットリスト（CSV）" onClose={onClose}>
+      <p className="small">列：net, board, ref, pin, pin_name, confidence（docs/wiring/pf-netlist.csv と同じ形）。board 列が「{board.name}」の行と空欄の行を使い、「部品番号-ピン番号」が一致するピンにネットを割り当てます。部品は先に「部品」ツールで置いてください。</p>
+      {!ro && <label className="btn">CSV を取り込む<input type="file" accept=".csv,text/csv" hidden onChange={async (e) => {
+        const f = e.target.files?.[0]; e.target.value = '';
+        if (!f) return;
+        try { setRes(importNetlist(eng.store, board.name, parseNetlist(await f.text()))); setErr(''); } catch (x) { setErr((x as Error).message); }
+      }} /></label>}
+      {err && <div className="error">{err}</div>}
+      {res && (
+        <div className="note small">
+          割り当て {res.matched} 本、新しいネット {res.netsCreated} 個。
+          {res.conflicts.length > 0 && <div>別のネットから付け替え: {res.conflicts.map((c) => `${c.label}（${c.was}→${c.now}）`).join(', ')}</div>}
+          {res.unmatched.length > 0 && <div>見つからないピン {res.unmatched.length} 本: {[...new Set(res.unmatched.map((r) => r.ref))].join(', ')}（部品を置くと割り当てられます）</div>}
+        </div>
+      )}
+      {!ro && <div className="hstack wrap">
+        <button className="btn primary" onClick={() => { const k = drawKnownLinks(eng.store); eng.toast(k ? `既知のつながりを結線で ${k} 本引きました` : '結線が必要なところはありません'); }}>既知のつながりを結線で引く</button>
+        <button className="btn" onClick={() => { const auto = eng.store.all('link').filter((l) => l.data.auto); if (confirm(`自動で引いた結線 ${auto.length} 本を消します`)) eng.store.transact((w) => auto.forEach((l) => w.remove(l.id))); }}>自動の結線を消す</button>
+      </div>}
+      <div className="hstack"><button className="btn" onClick={() => download(`${board.name}-netlist.csv`, exportNetlist(eng.store, board.name), 'text/csv')}>CSV に書き出す</button></div>
+    </Modal>
+  );
+}
+
+function LayersDialog({ board, onClose, onSave }: { board: BoardMeta; onClose: () => void; onSave: (l: Layer[]) => Promise<void> }) {
+  const [layers, setLayers] = useState<Layer[]>(board.layers);
+  const [err, setErr] = useState('');
+  const set = (i: number, p: Partial<Layer>) => setLayers(layers.map((l, j) => (i === j ? { ...l, ...p } : l)));
+  return (
+    <Modal title="層の構成" onClose={onClose}>
+      <p className="small mut">上から順に、表（部品面）→ 裏。層を消しても、その層の配線は消えません（層の選び直しが必要です）。</p>
+      {layers.map((l, i) => (
+        <div key={l.id} className="hstack">
+          <input type="color" value={l.color} onChange={(e) => set(i, { color: e.target.value })} />
+          <input value={l.name} onChange={(e) => set(i, { name: e.target.value })} />
+          <select value={l.side} onChange={(e) => set(i, { side: e.target.value as Layer['side'] })}><option value="top">表</option><option value="inner">内層</option><option value="bottom">裏</option></select>
+          <button className="icon" onClick={() => setLayers(layers.filter((_, j) => j !== i))} disabled={layers.length <= 1}>✕</button>
+        </div>
+      ))}
+      <div className="hstack">
+        <button className="btn small" onClick={() => setLayers([...layers.slice(0, -1), { id: newId('L'), name: `内層 ${layers.length}`, side: 'inner', color: '#e0c040' }, ...layers.slice(-1)])}>内層を追加</button>
+        <button className="btn primary" onClick={() => void onSave(layers).catch((e) => setErr((e as Error).message))}>保存</button>
+      </div>
+      {err && <div className="error">{err}</div>}
+    </Modal>
+  );
+}
+
+function HelpDialog({ onClose }: { onClose: () => void }) {
+  return (
+    <Modal title="使い方" onClose={onClose}>
+      <div className="help small">
+        <p><b>表示</b>：ホイール・ピンチで拡大縮小。空き場所のドラッグ、右ドラッグ、Space＋ドラッグ、指 1 本で画面移動。<kbd>F</kbd> で全体。</p>
+        <p><b>写真</b>：<kbd>Tab</kbd>／<kbd>⇧Tab</kbd>（画面下の ◀▶）で 1 枚ずつ表示、<kbd>`</kbd> で全部。1 枚表示中に <kbd>Space</kbd>（画面下の「見比べ」）を押している間は直前の写真。表と裏の見比べに使います。1 枚表示にすると、描く層もその写真の面に切り替わります。</p>
+        <p><b>配線 T</b>：押した点をつなぎます。ビア・ピン・配線に着くと自動で確定（ダブルクリック・ダブルタップ・Enter・「確定」でも）。<kbd>⇧</kbd> で 45° 固定。表は実線、裏は破線、内層は点線。</p>
+        <p><b>結線 K</b>：写真では線が見えないが、つながりが分かっている区間（導通確認・推定）。端は 2 つとも、ビア・ピン・配線の頂点に付けます。部品やビアを動かすと追従します。</p>
+        <p><b>部品 U</b>：IC・コネクタなどを置いて、全ピンを並べます。ネットリスト（CSV）を取り込むと、ピンにネットが付き、「既知のつながりを結線で引く」で一覧表の配線が全部画面に出ます。</p>
+        <p><b>ビア A・ピン P</b>：置くだけ。ピンには「IC1-50 /CS0」のように名前を付けられます。<b>色 C</b>：ビア・ピンに印の色（表と裏の対応を示す用）。数字キーで色を選択。<b>ネット割当 N</b>：右でネットを選んでから押す。</p>
+        <p><b>位置合わせ R</b>：左で写真を選び、① 位置の分かっている点 → ② この写真の上の同じ点、を押します。</p>
+        <p><b>Apple Pencil</b>：Pencil で描き、指で画面移動・ピンチ・選択します（Pencil を一度使うと自動でこの使い分けになります）。Pencil のホバーでもネットが光ります。</p>
+        <p><b>保存</b>：自動。他の人の変更は数秒ごとに取り込みます（同じものを同時に直したときは後の変更が残ります）。</p>
+      </div>
+    </Modal>
+  );
+}

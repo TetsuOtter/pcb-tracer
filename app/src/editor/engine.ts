@@ -1,0 +1,1006 @@
+import type { BoardMeta, LinkData, LinkEnd, Pt, TraceData } from '@pcb-tracer/shared';
+import type { AnyEnt, BoardStore, Ent } from '../data/board-store';
+import type { DataSource } from '../data/source';
+import { newId } from '../data/ids';
+import * as G from './geom';
+import { type FullSpec, localPins, pinWorld, placeFromClicks, rowEndPin, spanPin } from './footprint';
+import {
+  TAG_COLORS, defaultPad, defaultVia, endPos, isNode, mergeNets, netOf, newNetEnt, pruneEmptyNets, withNet,
+} from './model';
+
+export type Tool = 'select' | 'trace' | 'via' | 'pad' | 'link' | 'component' | 'paint' | 'assign' | 'align';
+
+export interface View { s: number; tx: number; ty: number }
+
+/** 吸着・選択の対象。vtx は配線の頂点、seg は配線の線分上の点。 */
+export interface Hit {
+  ent: AnyEnt;
+  kind: 'node' | 'vertex' | 'seg' | 'link' | 'comp';
+  pt: Pt;
+  vtx?: number;
+  segIndex?: number;
+}
+
+interface TraceDraft { pts: Pt[]; start: Hit | null; cursor: Pt | null }
+interface CompDraft { ref: string; value: string; spec: FullSpec; clicks: Pt[] }
+
+const TOUCH_SLOP = 8;
+const DOUBLE_TAP_MS = 350;
+
+/**
+ * エディタ本体（React の外で動く）。写真は DOM の <img> に CSS の射影変換を掛けて重ね、
+ * 配線などはその上の canvas に描く（要素数が多くても再描画が軽いように）。
+ */
+export class Engine {
+  view: View = { s: 0.25, tx: 20, ty: 20 };
+  tool: Tool = 'select';
+  activeLayer = '';
+  hiddenLayers = new Set<string>();
+  dimOtherLayers = true;
+  sel: string | null = null;
+  selNet: string | null = null;
+  hover: { net: string | null; id: string | null } = { net: null, id: null };
+  paintColor = TAG_COLORS[0];
+  solo: string | null = null;
+  prevSolo: string | null = null;
+  peek = false;
+  activePhoto: string | null = null;
+  alignPend: Pt | null = null;
+  /** Pencil を使ったら、指は画面移動だけにする（手のひらや指で誤って描かないように）。 */
+  penMode = false;
+  trace: TraceDraft | null = null;
+  linkStart: { end: LinkEnd; net: string | null } | null = null;
+  comp: CompDraft | null = null;
+  snap: Pt | null = null;
+  cursorWorld: Pt = [0, 0];
+  message = '';
+
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private imgLayer: HTMLDivElement;
+  private imgs = new Map<string, HTMLImageElement>();
+  private loadedUrls = new Map<string, string>();
+  private raf = 0;
+  private uiListeners = new Set<() => void>();
+  private unsub: () => void;
+  private pointers = new Map<number, { x: number; y: number; type: string; sx: number; sy: number; moved: boolean }>();
+  private gesture: null | { kind: 'pan'; tx: number; ty: number; sx: number; sy: number }
+    | { kind: 'pinch'; d0: number; c0: Pt; view: View }
+    | { kind: 'move'; ids: string[]; start: Pt; orig: Map<string, AnyEnt>; moved: boolean }
+    | { kind: 'vertex'; id: string; vtx: number; orig: AnyEnt } = null;
+  private lastTap = { t: 0, x: 0, y: 0 };
+  private resizeObs: ResizeObserver;
+
+  constructor(
+    readonly root: HTMLDivElement,
+    readonly store: BoardStore,
+    public board: BoardMeta,
+    private src: DataSource,
+    private projectId: string,
+  ) {
+    root.innerHTML = '';
+    root.classList.add('vp');
+    this.imgLayer = document.createElement('div');
+    this.imgLayer.className = 'vp-imgs';
+    this.canvas = document.createElement('canvas');
+    this.canvas.className = 'vp-canvas';
+    root.append(this.imgLayer, this.canvas);
+    this.ctx = this.canvas.getContext('2d')!;
+    this.activeLayer = board.layers[0]?.id ?? '';
+    this.unsub = store.subscribe(() => { this.syncImgs(); this.request(); this.emitUi(); });
+    // 大きさが決まる前に全体表示を計算すると位置がずれるので、最初の大きさが分かってから合わせる。
+    let fitted = false;
+    this.resizeObs = new ResizeObserver(() => {
+      const r = root.getBoundingClientRect();
+      if (!fitted && r.width > 0 && r.height > 0) { fitted = true; this.fit(); }
+      this.request();
+    });
+    this.resizeObs.observe(root);
+    this.bindInput();
+    this.syncImgs();
+  }
+
+  destroy() {
+    this.unsub();
+    this.resizeObs.disconnect();
+    cancelAnimationFrame(this.raf);
+    window.removeEventListener('keydown', this.onKey);
+    window.removeEventListener('keyup', this.onKeyUp);
+    this.root.innerHTML = '';
+  }
+
+  onUi(fn: () => void) { this.uiListeners.add(fn); return () => { this.uiListeners.delete(fn); }; }
+  emitUi() { for (const f of this.uiListeners) f(); }
+
+  get readonly() { return this.store.readonly; }
+
+  /* ================= 座標 ================= */
+  s2w(x: number, y: number): Pt { return [(x - this.view.tx) / this.view.s, (y - this.view.ty) / this.view.s]; }
+  w2s(x: number, y: number): Pt { return [x * this.view.s + this.view.tx, y * this.view.s + this.view.ty]; }
+  private evPt(e: { clientX: number; clientY: number }): Pt {
+    const r = this.root.getBoundingClientRect();
+    return [e.clientX - r.left, e.clientY - r.top];
+  }
+
+  fit() {
+    const r = this.root.getBoundingClientRect();
+    const pts: Pt[] = [];
+    for (const ph of this.photos()) if (ph.data.visible && ph.data.w)
+      for (const c of [[0, 0], [ph.data.w, 0], [0, ph.data.h], [ph.data.w, ph.data.h]] as Pt[]) pts.push(G.apply(ph.data.H, c[0], c[1]));
+    for (const e of this.store.values()) if (isNode(e)) pts.push([e.data.x, e.data.y]);
+    const [x0, y0, x1, y1] = pts.length ? G.bbox(pts) : [0, 0, 4000, 3000];
+    const s = Math.min((r.width || 1000) / Math.max(x1 - x0, 50), (r.height || 700) / Math.max(y1 - y0, 50)) * 0.92;
+    this.view = { s, tx: (r.width - (x1 - x0) * s) / 2 - x0 * s, ty: (r.height - (y1 - y0) * s) / 2 - y0 * s };
+    this.request();
+  }
+
+  zoomTo(pts: Pt[]) {
+    if (!pts.length) return;
+    const r = this.root.getBoundingClientRect();
+    const [x0, y0, x1, y1] = G.bbox(pts);
+    const w = Math.max(x1 - x0, 150), h = Math.max(y1 - y0, 150);
+    const s = Math.min(r.width / w, r.height / h) * 0.7;
+    this.view = { s, tx: r.width / 2 - ((x0 + x1) / 2) * s, ty: r.height / 2 - ((y0 + y1) / 2) * s };
+    this.request();
+  }
+
+  /* ================= 写真 ================= */
+  photos(): Ent<'photo'>[] {
+    return this.store.all('photo').sort((a, b) => a.data.order - b.data.order);
+  }
+  photoVisible(id: string): boolean {
+    if (this.peek && this.prevSolo) return id === this.prevSolo;
+    if (this.solo) return id === this.solo;
+    return !!this.store.get(id, 'photo')?.data.visible;
+  }
+
+  /** 表示中の写真だけ読み込む（iPad はメモリが少なく、全部を展開すると落ちる）。 */
+  private syncImgs() {
+    const list = this.photos();
+    const keep = new Set(list.map((p) => p.id));
+    for (const [id, im] of this.imgs) if (!keep.has(id)) { im.remove(); this.imgs.delete(id); this.loadedUrls.delete(id); }
+    list.forEach((ph, i) => {
+      let im = this.imgs.get(ph.id);
+      if (!im) {
+        im = document.createElement('img');
+        im.draggable = false;
+        im.decoding = 'async';
+        im.onload = () => {
+          const cur = this.store.get(ph.id, 'photo');
+          if (cur && (!cur.data.w || cur.data.w !== im!.naturalWidth) && !this.readonly)
+            this.store.transact((w) => w.put({ ...cur, data: { ...cur.data, w: im!.naturalWidth, h: im!.naturalHeight } }));
+        };
+        this.imgs.set(ph.id, im);
+      }
+      im.style.zIndex = String(list.length - i);
+      if (im.parentNode !== this.imgLayer) this.imgLayer.appendChild(im);
+    });
+    this.layoutImgs();
+  }
+
+  private layoutImgs() {
+    const V: number[] = [this.view.s, 0, this.view.tx, 0, this.view.s, this.view.ty, 0, 0, 1];
+    const recent = [this.solo, this.prevSolo].filter(Boolean);
+    for (const ph of this.photos()) {
+      const im = this.imgs.get(ph.id)!;
+      const vis = this.photoVisible(ph.id);
+      im.style.transform = G.toCssMatrix3d(G.mul(V, ph.data.H));
+      im.style.opacity = String(ph.data.opacity ?? 1);
+      im.style.display = vis ? '' : 'none';
+      const want = vis || recent.includes(ph.id);
+      if (want && !this.loadedUrls.has(ph.id)) {
+        this.loadedUrls.set(ph.id, 'loading');
+        this.src.photoUrl(this.projectId, this.board.id, ph.id, ph.data.blobKey)
+          .then((u) => { this.loadedUrls.set(ph.id, u); im.src = u; })
+          .catch((e) => { this.loadedUrls.delete(ph.id); this.toast('写真を読めません: ' + (e as Error).message); });
+      } else if (!want && this.loadedUrls.has(ph.id) && this.imgs.size > 3) {
+        this.loadedUrls.delete(ph.id);
+        im.removeAttribute('src');
+      }
+    }
+  }
+
+  setSolo(id: string | null) {
+    if (id !== this.solo) { if (this.solo) this.prevSolo = this.solo; this.solo = id; }
+    if (id) {
+      this.activePhoto = id;
+      const ph = this.store.get(id, 'photo');
+      if (ph) {
+        const cand = this.board.layers.filter((l) => l.side === ph.data.side);
+        if (cand.length && !cand.some((l) => l.id === this.activeLayer))
+          this.activeLayer = (ph.data.side === 'top' ? cand[0] : cand[cand.length - 1]).id;
+      }
+    }
+    this.request();
+    this.emitUi();
+  }
+  cycleSolo(dir: 1 | -1) {
+    const vis = this.photos().filter((p) => p.data.visible);
+    if (!vis.length) return;
+    let i = vis.findIndex((p) => p.id === this.solo);
+    i = this.solo === null ? (dir > 0 ? 0 : vis.length - 1) : (i + dir + vis.length) % vis.length;
+    this.setSolo(vis[i].id);
+  }
+  setPeek(on: boolean) { if (this.peek !== on) { this.peek = on; this.request(); this.emitUi(); } }
+
+  /* ================= 描画 ================= */
+  request() {
+    if (this.raf) return;
+    this.raf = requestAnimationFrame(() => { this.raf = 0; this.draw(); });
+  }
+
+  private hlActive(): { net: string | null; id: string | null } | null {
+    if (this.hover.net || this.hover.id) return this.hover;
+    if (this.selNet) return { net: this.selNet, id: null };
+    if (this.sel) return { net: netOf(this.store.get(this.sel)), id: this.sel };
+    return null;
+  }
+  private isHl(e: AnyEnt, hl: { net: string | null; id: string | null } | null) {
+    if (!hl) return false;
+    if (hl.net) return netOf(e) === hl.net || (e.kind === 'component' && false);
+    return e.id === hl.id;
+  }
+  netColor(id: string | null) { return (id && this.store.get(id, 'net')?.data.color) || '#b8bcc4'; }
+  layerOf(id: string | null) { return this.board.layers.find((l) => l.id === id); }
+  displayLabel(e: AnyEnt): string {
+    if (e.kind === 'pad') {
+      if (e.data.label) return e.data.label;
+      if (e.data.comp) return `${this.store.get(e.data.comp, 'component')?.data.ref ?? '?'}-${e.data.pin}`;
+    }
+    if (e.kind === 'via') return e.data.label;
+    return '';
+  }
+
+  private draw() {
+    const r = this.root.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    if (this.canvas.width !== Math.round(r.width * dpr) || this.canvas.height !== Math.round(r.height * dpr)) {
+      this.canvas.width = Math.round(r.width * dpr);
+      this.canvas.height = Math.round(r.height * dpr);
+    }
+    this.layoutImgs();
+    const c = this.ctx, k = 1 / this.view.s;
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    c.setTransform(dpr * this.view.s, 0, 0, dpr * this.view.s, dpr * this.view.tx, dpr * this.view.ty);
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+    const hl = this.hlActive();
+    const alphaFor = (e: AnyEnt, layer: string | null) => {
+      if (hl) return this.isHl(e, hl) ? 1 : 0.13;
+      if (layer && this.dimOtherLayers && this.activeLayer && layer !== this.activeLayer) return 0.4;
+      return 1;
+    };
+    const all = [...this.store.values()];
+    // 部品の外形
+    for (const e of all) if (e.kind === 'component') {
+      const pads = all.filter((p) => p.kind === 'pad' && p.data.comp === e.id) as Ent<'pad'>[];
+      if (!pads.length) continue;
+      const [x0, y0, x1, y1] = G.bbox(pads.map((p) => [p.data.x, p.data.y]));
+      const m = e.data.place.scale * 0.6;
+      c.globalAlpha = hl ? 0.3 : 0.7;
+      c.strokeStyle = this.sel === e.id ? '#ffffff' : '#9aa3b5';
+      c.lineWidth = (this.sel === e.id ? 2 : 1) * k;
+      c.setLineDash([4 * k, 3 * k]);
+      c.strokeRect(x0 - m, y0 - m, x1 - x0 + 2 * m, y1 - y0 + 2 * m);
+      c.setLineDash([]);
+      if (this.view.s > 0.12) {
+        this.text(e.data.ref + (e.data.value ? ` ${e.data.value}` : ''), x0 - m, y0 - m - 4 * k, k, '#cfd6e4', 12);
+      }
+    }
+    // 配線（内層 → 裏 → 表の順。表を手前に）
+    const order = { inner: 0, bottom: 1, top: 2 } as const;
+    const traces = all.filter((e): e is Ent<'trace'> => e.kind === 'trace')
+      .filter((t) => !this.hiddenLayers.has(t.data.layer))
+      .sort((a, b) => order[this.layerOf(a.data.layer)?.side ?? 'top'] - order[this.layerOf(b.data.layer)?.side ?? 'top']);
+    for (const t of traces) {
+      const side = this.layerOf(t.data.layer)?.side ?? 'top';
+      const on = this.isHl(t, hl);
+      c.globalAlpha = alphaFor(t, t.data.layer);
+      c.strokeStyle = this.netColor(t.data.net);
+      c.lineWidth = (on ? 4 : 2.6) * k;
+      c.setLineDash(side === 'bottom' ? [10 * k, 6 * k] : side === 'inner' ? [2 * k, 5 * k] : []);
+      c.beginPath();
+      t.data.pts.forEach((p, i) => (i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])));
+      c.stroke();
+      if (this.sel === t.id) {
+        c.setLineDash([]);
+        c.globalAlpha = 1;
+        for (const p of t.data.pts) { c.fillStyle = '#fff'; c.fillRect(p[0] - 4 * k, p[1] - 4 * k, 8 * k, 8 * k); }
+      }
+    }
+    c.setLineDash([]);
+    // 結線（見えない区間）
+    for (const e of all) if (e.kind === 'link') {
+      const a = endPos(this.store, e.data.a), b = endPos(this.store, e.data.b);
+      const on = this.isHl(e, hl);
+      c.globalAlpha = alphaFor(e, null);
+      c.strokeStyle = this.netColor(e.data.net);
+      c.lineWidth = (on ? 2.6 : 1.6) * k;
+      c.setLineDash(e.data.conf === '実測' ? [1.5 * k, 4 * k] : [7 * k, 4 * k, 1.5 * k, 4 * k]);
+      c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke();
+      c.setLineDash([]);
+      if (this.sel === e.id) { c.strokeStyle = '#fff'; c.lineWidth = 1 * k; c.strokeRect(Math.min(a[0], b[0]) - 3 * k, Math.min(a[1], b[1]) - 3 * k, Math.abs(a[0] - b[0]) + 6 * k, Math.abs(a[1] - b[1]) + 6 * k); }
+    }
+    // ビア・ピン
+    for (const e of all) {
+      if (e.kind !== 'via' && e.kind !== 'pad') continue;
+      if (e.kind === 'pad' && e.data.layer && this.hiddenLayers.has(e.data.layer)) continue;
+      const rr = Math.max(e.data.r ?? this.defaultR(e), 4 * k);
+      c.globalAlpha = alphaFor(e, e.kind === 'pad' ? e.data.layer : null);
+      c.lineWidth = Math.max(2 * k, rr * 0.22);
+      c.strokeStyle = e.data.net ? this.netColor(e.data.net) : '#d0d0d0';
+      c.fillStyle = e.data.tag ?? 'transparent';
+      c.beginPath();
+      if (e.kind === 'pad' && e.data.shape === 'square') c.rect(e.data.x - rr, e.data.y - rr, 2 * rr, 2 * rr);
+      else c.arc(e.data.x, e.data.y, rr, 0, Math.PI * 2);
+      if (e.data.tag) { c.globalAlpha *= 0.85; c.fill(); c.globalAlpha = alphaFor(e, null); }
+      c.stroke();
+      if (e.kind === 'via') { c.beginPath(); c.arc(e.data.x, e.data.y, rr * 0.35, 0, Math.PI * 2); c.stroke(); }
+      if (this.sel === e.id) {
+        c.globalAlpha = 1; c.strokeStyle = '#fff'; c.lineWidth = 2 * k; c.setLineDash([3 * k, 3 * k]);
+        c.beginPath(); c.arc(e.data.x, e.data.y, rr + 5 * k, 0, Math.PI * 2); c.stroke(); c.setLineDash([]);
+      }
+      const lab = this.displayLabel(e);
+      const on = this.isHl(e, hl);
+      if (lab && (on || this.view.s * rr > 7 || this.sel === e.id)) {
+        c.globalAlpha = on || !hl ? 1 : 0.25;
+        this.text(lab, e.data.x + rr + 3 * k, e.data.y - rr, k, '#ffffff', 11);
+      }
+    }
+    c.globalAlpha = 1;
+    // 下書き
+    if (this.trace?.pts.length) {
+      const pts = [...this.trace.pts, this.trace.cursor ?? this.trace.pts[this.trace.pts.length - 1]];
+      c.strokeStyle = '#ffffff'; c.lineWidth = 2 * k; c.setLineDash([6 * k, 4 * k]);
+      c.beginPath(); pts.forEach((p, i) => (i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1]))); c.stroke(); c.setLineDash([]);
+    }
+    if (this.linkStart) {
+      const a = endPos(this.store, this.linkStart.end), b = this.snap ?? this.cursorWorld;
+      c.strokeStyle = '#ffffff'; c.lineWidth = 1.6 * k; c.setLineDash([7 * k, 4 * k, 1.5 * k, 4 * k]);
+      c.beginPath(); c.moveTo(a[0], a[1]); c.lineTo(b[0], b[1]); c.stroke(); c.setLineDash([]);
+    }
+    if (this.comp) this.drawCompPreview(k);
+    if (this.snap) { c.strokeStyle = '#ffeb3b'; c.lineWidth = 2 * k; c.beginPath(); c.arc(this.snap[0], this.snap[1], 9 * k, 0, Math.PI * 2); c.stroke(); }
+    if (this.tool === 'align') this.drawAlign(k);
+  }
+
+  defaultR(e: AnyEnt): number {
+    if (e.kind === 'pad' && e.data.comp) {
+      const comp = this.store.get(e.data.comp, 'component');
+      if (comp) return comp.data.place.scale * 0.32;
+    }
+    return 8;
+  }
+
+  private text(s: string, x: number, y: number, k: number, color: string, px: number) {
+    const c = this.ctx;
+    c.font = `600 ${px * k}px -apple-system, "Hiragino Sans", sans-serif`;
+    c.lineWidth = 3 * k;
+    c.strokeStyle = '#000';
+    c.strokeText(s, x, y);
+    c.fillStyle = color;
+    c.fillText(s, x, y);
+  }
+
+  private drawCompPreview(k: number) {
+    const d = this.comp!, c = this.ctx;
+    const pts = [...d.clicks, this.snap ?? this.cursorWorld];
+    c.fillStyle = '#ffeb3b';
+    for (const p of d.clicks) { c.beginPath(); c.arc(p[0], p[1], 5 * k, 0, Math.PI * 2); c.fill(); }
+    if (pts.length >= 2) {
+      const { place, spec } = placeFromClicks(d.spec, pts[0], pts[1], pts[2] ?? null);
+      c.strokeStyle = '#ffeb3b'; c.lineWidth = 1.5 * k;
+      for (const lp of localPins(spec)) {
+        const p = pinWorld(place, lp.u, lp.v);
+        c.beginPath(); c.arc(p[0], p[1], place.scale * 0.3, 0, Math.PI * 2); c.stroke();
+      }
+    }
+  }
+
+  private drawAlign(k: number) {
+    const ph = this.activePhoto ? this.store.get(this.activePhoto, 'photo') : undefined;
+    if (!ph) return;
+    const c = this.ctx;
+    c.strokeStyle = '#ff40ff'; c.lineWidth = 2 * k;
+    ph.data.pairs.forEach((pr, i) => {
+      const b = G.apply(ph.data.H, pr.px[0], pr.px[1]);
+      c.beginPath(); c.moveTo(pr.world[0], pr.world[1]); c.lineTo(b[0], b[1]); c.stroke();
+      c.beginPath(); c.arc(pr.world[0], pr.world[1], 6 * k, 0, Math.PI * 2); c.stroke();
+      this.text('#' + (i + 1), pr.world[0] + 8 * k, pr.world[1] + 4 * k, k, '#ff80ff', 11);
+    });
+    if (this.alignPend) { c.lineWidth = 3 * k; c.beginPath(); c.arc(this.alignPend[0], this.alignPend[1], 12 * k, 0, Math.PI * 2); c.stroke(); }
+  }
+
+  /* ================= 当たり判定 ================= */
+  pick(p: Pt, tolPx = 10, opts: { exclude?: string; nodesOnly?: boolean } = {}): Hit | null {
+    const tol = tolPx / this.view.s;
+    let best: Hit | null = null, bd = Infinity;
+    for (const e of this.store.values()) {
+      if (e.id === opts.exclude || !isNode(e)) continue;
+      if (e.kind === 'pad' && e.data.layer && this.hiddenLayers.has(e.data.layer)) continue;
+      const d = G.dist(p, [e.data.x, e.data.y]);
+      const rr = Math.max(e.data.r ?? this.defaultR(e), tol);
+      if (d <= rr && d < bd) { bd = d; best = { ent: e, kind: 'node', pt: [e.data.x, e.data.y] }; }
+    }
+    if (best || opts.nodesOnly) return best;
+    for (const e of this.store.values()) {
+      if (e.id === opts.exclude || e.kind !== 'trace' || this.hiddenLayers.has(e.data.layer)) continue;
+      e.data.pts.forEach((q, i) => {
+        const d = G.dist(p, q);
+        if (d < tol && d < bd) { bd = d; best = { ent: e, kind: 'vertex', pt: [...q] as Pt, vtx: i }; }
+      });
+    }
+    if (best) return best;
+    for (const e of this.store.values()) {
+      if (e.id === opts.exclude) continue;
+      if (e.kind === 'trace' && !this.hiddenLayers.has(e.data.layer)) {
+        for (let i = 1; i < e.data.pts.length; i++) {
+          const q = G.projectOnSegment(p, e.data.pts[i - 1], e.data.pts[i]);
+          const d = G.dist(p, q.pt);
+          if (d < tol && d < bd) { bd = d; best = { ent: e, kind: 'seg', pt: q.pt, segIndex: i }; }
+        }
+      } else if (e.kind === 'link') {
+        const q = G.projectOnSegment(p, endPos(this.store, e.data.a), endPos(this.store, e.data.b));
+        const d = G.dist(p, q.pt);
+        if (d < tol && d < bd) { bd = d; best = { ent: e, kind: 'link', pt: q.pt }; }
+      }
+    }
+    if (best) return best;
+    for (const e of this.store.values()) {
+      if (e.kind !== 'component') continue;
+      const pads = this.store.all('pad').filter((q) => q.data.comp === e.id);
+      if (!pads.length) continue;
+      const [x0, y0, x1, y1] = G.bbox(pads.map((q) => [q.data.x, q.data.y]));
+      const m = e.data.place.scale * 0.6;
+      if (p[0] > x0 - m && p[0] < x1 + m && p[1] > y0 - m && p[1] < y1 + m) return { ent: e, kind: 'comp', pt: p };
+    }
+    return null;
+  }
+
+  /* ================= 入力 ================= */
+  private bindInput() {
+    const el = this.root;
+    el.addEventListener('contextmenu', (e) => e.preventDefault());
+    el.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const [mx, my] = this.evPt(e);
+      if (e.shiftKey) { this.view.tx -= e.deltaX || e.deltaY; this.view.ty -= e.deltaX ? e.deltaY : 0; }
+      else {
+        const f = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015));
+        this.zoomAt(mx, my, f);
+      }
+      this.request(); this.emitUi();
+    }, { passive: false });
+    el.addEventListener('pointerdown', (e) => this.onDown(e));
+    el.addEventListener('pointermove', (e) => this.onMove(e));
+    el.addEventListener('pointerup', (e) => this.onUp(e));
+    el.addEventListener('pointercancel', (e) => { this.pointers.delete(e.pointerId); this.gesture = null; });
+    el.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch' && !this.pointers.size) { this.hover = { net: null, id: null }; this.snap = null; this.request(); } });
+    window.addEventListener('keydown', this.onKey);
+    window.addEventListener('keyup', this.onKeyUp);
+  }
+
+  zoomAt(mx: number, my: number, f: number) {
+    const ns = Math.min(Math.max(this.view.s * f, 0.02), 30);
+    const [wx, wy] = this.s2w(mx, my);
+    this.view = { s: ns, tx: mx - wx * ns, ty: my - wy * ns };
+  }
+
+  private spaceDown = false;
+
+  private onDown(e: PointerEvent) {
+    const sp = this.evPt(e);
+    // Pencil で描いている間に画面に触れた手のひらは無視する。
+    if (e.pointerType === 'touch' && [...this.pointers.values()].some((p) => p.type === 'pen')) return;
+    this.root.setPointerCapture(e.pointerId);
+    this.pointers.set(e.pointerId, { x: sp[0], y: sp[1], type: e.pointerType, sx: sp[0], sy: sp[1], moved: false });
+    if (e.pointerType === 'pen') this.penMode = true;
+    if (e.pointerType === 'touch') {
+      const touches = [...this.pointers.values()].filter((p) => p.type === 'touch');
+      if (touches.length === 2) {
+        const [a, b] = touches;
+        this.gesture = { kind: 'pinch', d0: Math.hypot(a.x - b.x, a.y - b.y), c0: [(a.x + b.x) / 2, (a.y + b.y) / 2], view: { ...this.view } };
+      } else if (touches.length === 1) {
+        // 指 1 本は離すまで決めない（2 本目が来たらピンチ、動いたら画面移動、そのまま離したらタップ）。
+        this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
+      }
+      return;
+    }
+    if (e.button === 1 || e.button === 2 || (e.button === 0 && (e.altKey || this.spaceDown))) {
+      this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
+      return;
+    }
+    if (e.button !== 0) return;
+    // ペンのダブルタップ（ダブルクリックの代わり）
+    const now = performance.now();
+    const dbl = now - this.lastTap.t < DOUBLE_TAP_MS && Math.hypot(sp[0] - this.lastTap.x, sp[1] - this.lastTap.y) < 14;
+    this.lastTap = { t: now, x: sp[0], y: sp[1] };
+    this.primary(sp, e.shiftKey, dbl, e.pointerType);
+  }
+
+  private onMove(e: PointerEvent) {
+    const sp = this.evPt(e);
+    const ptr = this.pointers.get(e.pointerId);
+    if (ptr) {
+      ptr.x = sp[0]; ptr.y = sp[1];
+      if (Math.hypot(sp[0] - ptr.sx, sp[1] - ptr.sy) > TOUCH_SLOP) ptr.moved = true;
+    }
+    const w = this.s2w(sp[0], sp[1]);
+    this.cursorWorld = w;
+    const g = this.gesture;
+    if (g?.kind === 'pinch') {
+      const touches = [...this.pointers.values()].filter((p) => p.type === 'touch');
+      if (touches.length >= 2) {
+        const [a, b] = touches;
+        const d = Math.hypot(a.x - b.x, a.y - b.y), c: Pt = [(a.x + b.x) / 2, (a.y + b.y) / 2];
+        const s = Math.min(Math.max(g.view.s * (d / g.d0), 0.02), 30);
+        const wc = [(g.c0[0] - g.view.tx) / g.view.s, (g.c0[1] - g.view.ty) / g.view.s];
+        this.view = { s, tx: c[0] - wc[0] * s, ty: c[1] - wc[1] * s };
+        this.request();
+      }
+      return;
+    }
+    if (g?.kind === 'pan' && ptr) {
+      if (ptr.type === 'touch' && !ptr.moved) return;
+      this.view.tx = g.tx + sp[0] - g.sx; this.view.ty = g.ty + sp[1] - g.sy;
+      this.request();
+      return;
+    }
+    if (g?.kind === 'move') { this.dragMove(g, w); return; }
+    if (g?.kind === 'vertex') {
+      const hit = this.pick(w, 10, { exclude: g.id });
+      const p = hit && hit.kind !== 'comp' ? hit.pt : w;
+      const cur = this.store.get(g.id, 'trace');
+      if (cur) this.liveSet(cur, { ...cur.data, pts: cur.data.pts.map((q, i) => (i === g.vtx ? p : q)) });
+      this.snap = hit ? hit.pt : null;
+      return;
+    }
+    if (e.pointerType === 'touch') return;
+    // ホバー（マウス・Pencil のホバー）
+    const drawing = this.tool === 'trace' || this.tool === 'via' || this.tool === 'pad' || this.tool === 'link' || this.tool === 'align' || this.tool === 'component';
+    const hit = this.pick(w, 10);
+    let snap: Pt | null = drawing && hit && hit.kind !== 'comp' ? hit.pt : null;
+    if (this.trace && !hit && e.shiftKey) snap = G.constrain45(this.trace.pts[this.trace.pts.length - 1], w);
+    if (this.trace) this.trace.cursor = snap ?? w;
+    this.snap = snap;
+    const hov = hit ? { net: netOf(hit.ent), id: netOf(hit.ent) ? null : hit.ent.id } : { net: null, id: null };
+    if (hov.net !== this.hover.net || hov.id !== this.hover.id) { this.hover = hov; this.emitUi(); }
+    this.request();
+  }
+
+  /** ドラッグ中の見た目だけを更新する（保存と履歴は離したときに 1 回）。 */
+  private live = new Map<string, AnyEnt>();
+  private liveSet(e: AnyEnt, data: AnyEnt['data']) {
+    const n = { ...e, data } as AnyEnt;
+    this.live.set(e.id, n);
+    this.store.preview(n);
+    this.request();
+  }
+
+  private onUp(e: PointerEvent) {
+    const ptr = this.pointers.get(e.pointerId);
+    this.pointers.delete(e.pointerId);
+    const g = this.gesture;
+    if (ptr?.type === 'touch') {
+      const remaining = [...this.pointers.values()].filter((p) => p.type === 'touch');
+      if (g?.kind === 'pinch') { if (!remaining.length) this.gesture = null; else this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: remaining[0].x, sy: remaining[0].y }; this.emitUi(); return; }
+      this.gesture = null;
+      if (!ptr.moved) {
+        // タップ。Pencil を使っているときは指で描かない（選択・強調だけ）。
+        const now = performance.now();
+        const dbl = now - this.lastTap.t < DOUBLE_TAP_MS && Math.hypot(ptr.x - this.lastTap.x, ptr.y - this.lastTap.y) < 20;
+        this.lastTap = { t: now, x: ptr.x, y: ptr.y };
+        if (this.penMode) this.selectAt([ptr.x, ptr.y]);
+        else this.primary([ptr.x, ptr.y], false, dbl, 'touch');
+      }
+      this.emitUi();
+      return;
+    }
+    if (g?.kind === 'move' || g?.kind === 'vertex') this.commitLive(g.kind === 'move' ? g.orig : new Map([[g.id, g.orig]]));
+    this.gesture = null;
+    this.snap = this.tool === 'select' ? null : this.snap;
+    this.emitUi();
+    this.request();
+  }
+
+  /** ドラッグ前の状態から 1 回の変更として記録し直す。 */
+  private commitLive(orig: Map<string, AnyEnt>) {
+    if (!this.live.size) return;
+    const finals = [...this.live.values()];
+    for (const o of orig.values()) this.store.preview(o);
+    this.live.clear();
+    this.store.transact((w) => finals.forEach((f) => w.put(f)));
+  }
+
+  private selectAt(sp: Pt) {
+    const hit = this.pick(this.s2w(sp[0], sp[1]), 14);
+    this.sel = hit?.ent.id ?? null;
+    this.selNet = hit ? netOf(hit.ent) : null;
+    this.request(); this.emitUi();
+  }
+
+  /** 主ボタン・ペン・（Pencil 未使用時の）指タップの動作。sp は画面座標。 */
+  private primary(sp: Pt, shift: boolean, dbl: boolean, ptype: string) {
+    const w = this.s2w(sp[0], sp[1]);
+    const tol = ptype === 'mouse' ? 10 : 16;
+    const hit = this.pick(w, tol);
+    if (this.readonly && this.tool !== 'select') this.setTool('select');
+    switch (this.tool) {
+      case 'select': {
+        if (hit && hit.kind === 'vertex' && this.sel === hit.ent.id && !this.readonly) {
+          this.gesture = { kind: 'vertex', id: hit.ent.id, vtx: hit.vtx!, orig: hit.ent };
+          return;
+        }
+        this.sel = hit?.ent.id ?? null;
+        this.selNet = hit ? netOf(hit.ent) : null;
+        if (hit && !this.readonly && (hit.kind === 'node' || hit.kind === 'comp')) this.startMove(hit.ent, w);
+        else if (!hit && ptype === 'mouse') this.gesture = { kind: 'pan', tx: this.view.tx, ty: this.view.ty, sx: sp[0], sy: sp[1] };
+        if (dbl && hit) { const n = netOf(hit.ent); if (n) this.zoomToNet(n); }
+        this.request(); this.emitUi();
+        return;
+      }
+      case 'trace': return this.traceClick(w, hit && hit.kind !== 'comp' && hit.kind !== 'link' ? hit : null, shift, dbl);
+      case 'via':
+      case 'pad': return this.placeNode(w, hit);
+      case 'link': return this.linkClick(w, hit && hit.kind !== 'comp' && hit.kind !== 'link' ? hit : null);
+      case 'component': return this.compClick(hit && hit.kind === 'node' ? hit.pt : w);
+      case 'paint':
+        if (hit && isNode(hit.ent)) {
+          const e = hit.ent;
+          this.store.transact((wr) => wr.put({ ...e, data: { ...e.data, tag: e.data.tag === this.paintColor ? null : this.paintColor } } as AnyEnt));
+        }
+        return;
+      case 'assign': return this.assignClick(hit);
+      case 'align': return this.alignClick(w, hit);
+    }
+  }
+
+  private startMove(ent: AnyEnt, w: Pt) {
+    // 動かすもの: ビア・ピン本体、部品ならその全ピン。重なっている配線の頂点も一緒に動かす。
+    const ids: string[] = [ent.id];
+    if (ent.kind === 'component') for (const p of this.store.all('pad')) if (p.data.comp === ent.id) ids.push(p.id);
+    if (ent.kind === 'pad' && ent.data.comp) { this.gesture = null; return; } // 部品のピンは部品ごと動かす
+    const orig = new Map<string, AnyEnt>();
+    for (const id of ids) orig.set(id, this.store.get(id)!);
+    const nodePts = ids.map((id) => this.store.get(id)).filter(isNode).map((n) => [n.data.x, n.data.y] as Pt);
+    for (const t of this.store.all('trace'))
+      if (t.data.pts.some((q) => nodePts.some((np) => G.dist(q, np) < 0.6))) { ids.push(t.id); orig.set(t.id, t); }
+    this.gesture = { kind: 'move', ids, start: w, orig, moved: false };
+  }
+
+  private dragMove(g: { ids: string[]; start: Pt; orig: Map<string, AnyEnt>; moved: boolean }, w: Pt) {
+    const dx = w[0] - g.start[0], dy = w[1] - g.start[1];
+    g.moved = true;
+    const moved = new Map<string, Pt>(); // 旧位置 → 新位置（配線の頂点を追従させる）
+    for (const id of g.ids) {
+      const o = g.orig.get(id)!;
+      if (o.kind === 'via' || o.kind === 'pad') {
+        moved.set(`${o.data.x},${o.data.y}`, [o.data.x + dx, o.data.y + dy]);
+        this.liveSet(o, { ...o.data, x: o.data.x + dx, y: o.data.y + dy });
+      } else if (o.kind === 'component') {
+        this.liveSet(o, { ...o.data, place: { ...o.data.place, origin: [o.data.place.origin[0] + dx, o.data.place.origin[1] + dy] } });
+      }
+    }
+    for (const id of g.ids) {
+      const o = g.orig.get(id)!;
+      if (o.kind !== 'trace') continue;
+      const pts = o.data.pts.map((q) => {
+        for (const [k, np] of moved) { const [x, y] = k.split(',').map(Number); if (G.dist(q, [x, y]) < 0.6) return np; }
+        return q;
+      });
+      this.liveSet(o, { ...o.data, pts });
+    }
+  }
+
+  /* ----- 配線 ----- */
+  private traceClick(w: Pt, hit: Hit | null, shift: boolean, dbl: boolean) {
+    let p = hit ? hit.pt : w;
+    if (!this.trace) {
+      this.trace = { pts: [p], start: hit, cursor: null };
+      this.request(); this.emitUi();
+      return;
+    }
+    const last = this.trace.pts[this.trace.pts.length - 1];
+    if (shift && !hit) p = G.constrain45(last, p);
+    if (dbl || G.dist(last, p) < 0.5) { this.finishTrace(null); return; }
+    this.trace.pts.push(p);
+    // ビア・ピン、または別の配線に着いたら確定する。
+    if (hit && (hit.kind === 'node' || hit.kind === 'vertex' || hit.kind === 'seg') && hit.ent.id !== this.trace.start?.ent.id) {
+      this.finishTrace(hit);
+      return;
+    }
+    this.request(); this.emitUi();
+  }
+
+  finishTrace(endHit: Hit | null) {
+    const d = this.trace;
+    this.trace = null;
+    if (!d || d.pts.length < 2) { this.request(); this.emitUi(); return; }
+    const pts = d.pts.map((p) => [+p[0].toFixed(1), +p[1].toFixed(1)] as Pt);
+    this.store.transact((w) => {
+      const refs = [d.start, endHit].filter(Boolean) as Hit[];
+      for (const h of refs) if (h.kind === 'seg') this.splitTraceAt(w, h);
+      const net = this.resolveNet(w, refs.map((h) => w.get(h.ent.id)!));
+      for (const h of refs) {
+        const cur = w.get(h.ent.id)!;
+        if (!netOf(cur)) w.put(withNet(cur, net));
+      }
+      const data: TraceData = { layer: this.activeLayer, pts, net, note: '' };
+      w.put({ id: newId('t'), kind: 'trace', data });
+      pruneEmptyNets(this.store, w);
+    });
+    this.request(); this.emitUi();
+  }
+
+  /** つながる相手のネットを決める。2 つのネットがつながるなら統合を確認する。 */
+  private resolveNet(w: { put(e: AnyEnt): void; remove(id: string): void; get(id: string): AnyEnt | undefined }, ents: AnyEnt[]): string {
+    const nets = [...new Set(ents.map(netOf).filter(Boolean))] as string[];
+    if (nets.length > 1) {
+      const a = this.store.get(nets[0], 'net'), b = this.store.get(nets[1], 'net');
+      if (confirm(`ネット「${a?.data.name}」と「${b?.data.name}」がつながります。統合しますか？`)) mergeNets(this.store, w as never, nets[0], nets[1]);
+    }
+    if (nets[0]) return nets[0];
+    if (this.selNet && this.store.get(this.selNet, 'net')) return this.selNet;
+    const n = newNetEnt(this.store);
+    w.put(n);
+    return n.id;
+  }
+
+  private splitTraceAt(w: { put(e: AnyEnt): void; get(id: string): AnyEnt | undefined }, h: Hit) {
+    const t = w.get(h.ent.id);
+    if (!t || t.kind !== 'trace' || h.segIndex === undefined) return;
+    const pts = [...t.data.pts];
+    pts.splice(h.segIndex, 0, [+h.pt[0].toFixed(1), +h.pt[1].toFixed(1)]);
+    w.put({ ...t, data: { ...t.data, pts } });
+  }
+
+  /* ----- ビア・ピン ----- */
+  private placeNode(w: Pt, hit: Hit | null) {
+    if (hit && hit.kind === 'node') { this.sel = hit.ent.id; this.selNet = netOf(hit.ent); this.request(); this.emitUi(); return; }
+    let label = '';
+    if (this.tool === 'pad') {
+      const l = prompt('ピン名（例: IC1-50 /CS0）。空欄のままでも置けます', '');
+      if (l === null) return;
+      label = l.trim();
+    }
+    const pt = hit && (hit.kind === 'seg' || hit.kind === 'vertex') ? hit.pt : w;
+    const id = newId(this.tool === 'via' ? 'v' : 'p');
+    this.store.transact((wr) => {
+      let net: string | null = null;
+      if (hit && (hit.kind === 'seg' || hit.kind === 'vertex')) { net = netOf(hit.ent); if (hit.kind === 'seg') this.splitTraceAt(wr, hit); }
+      const x = +pt[0].toFixed(1), y = +pt[1].toFixed(1);
+      if (this.tool === 'via') wr.put({ id, kind: 'via', data: { ...defaultVia(x, y), net } });
+      else {
+        wr.put({ id, kind: 'pad', data: { ...defaultPad(x, y, null), label, net } });
+      }
+    });
+    this.sel = id;
+    this.request(); this.emitUi();
+  }
+
+  /* ----- 結線（見えない区間） ----- */
+  private linkClick(w: Pt, hit: Hit | null) {
+    const end: LinkEnd = hit
+      ? { ref: hit.ent.id, vtx: hit.kind === 'vertex' ? hit.vtx! : null, pt: hit.pt }
+      : { ref: null, vtx: null, pt: w };
+    if (hit?.kind === 'seg') { this.toast('結線の端は、ビア・ピン・配線の頂点にしてください'); return; }
+    if (!this.linkStart) {
+      this.linkStart = { end, net: hit ? netOf(hit.ent) : null };
+      this.request(); this.emitUi();
+      return;
+    }
+    const a = this.linkStart.end;
+    this.linkStart = null;
+    if (a.ref && a.ref === end.ref && a.vtx === end.vtx) { this.request(); this.emitUi(); return; }
+    this.store.transact((wr) => {
+      const ends = [a, end].map((x) => (x.ref ? wr.get(x.ref) : undefined)).filter(Boolean) as AnyEnt[];
+      const net = this.resolveNet(wr, ends);
+      for (const e of ends) if (!netOf(wr.get(e.id))) wr.put(withNet(wr.get(e.id)!, net));
+      const conf = (prompt('このつながりの根拠（実測 / 写真(複数突合) / 写真 / 推定 / 不明）', '実測') ?? '') as LinkData['conf'];
+      const data: LinkData = { a, b: end, net, conf: ['実測', '写真(複数突合)', '写真', '推定', '不明'].includes(conf) ? conf : '', note: '', auto: false };
+      wr.put({ id: newId('k'), kind: 'link', data });
+      pruneEmptyNets(this.store, wr);
+    });
+    this.request(); this.emitUi();
+  }
+
+  /* ----- 部品 ----- */
+  startComponent(ref: string, value: string, spec: FullSpec) {
+    this.setTool('component');
+    this.comp = { ref, value, spec, clicks: [] };
+    this.emitUi();
+  }
+  compPrompt(): string {
+    const d = this.comp;
+    if (!d) return '';
+    const sp = spanPin(d.spec);
+    const steps = [`${d.ref} の 1 番ピンの中心`, `${d.ref} の ${rowEndPin(d.spec)} 番ピン（1 列目の最後）`, sp ? `${d.ref} の ${sp} 番ピン（列の間隔と向きを決める）` : ''];
+    return steps[d.clicks.length] || '';
+  }
+  private compClick(p: Pt) {
+    const d = this.comp;
+    if (!d) { this.toast('先に「部品を置く」で部品の種類を選んでください'); return; }
+    d.clicks.push(p);
+    const need = spanPin(d.spec) ? 3 : 2;
+    if (d.clicks.length < need) { this.request(); this.emitUi(); return; }
+    const { place, spec } = placeFromClicks(d.spec, d.clicks[0], d.clicks[1], d.clicks[2] ?? null);
+    const compId = newId('c');
+    this.store.transact((w) => {
+      w.put({ id: compId, kind: 'component', data: { ref: d.ref, value: d.value, footprint: spec, place, side: place.mirror ? 'bottom' : 'top', note: '' } });
+      for (const lp of localPins(spec)) {
+        const [x, y] = pinWorld(place, lp.u, lp.v);
+        w.put({ id: newId('p'), kind: 'pad', data: { ...defaultPad(+x.toFixed(1), +y.toFixed(1), null), shape: lp.pin === '1' || lp.pin === 'A1' ? 'square' : 'round', comp: compId, pin: lp.pin } });
+      }
+    });
+    this.comp = null;
+    this.sel = compId;
+    this.setTool('select');
+    this.toast(`${d.ref} を置きました（${spec.pins} ピン）`);
+  }
+
+  /** 部品のピン位置を、配置（place）から作り直す（ネットは残す）。 */
+  relayoutComponent(compId: string, place = this.store.get(compId, 'component')?.data.place) {
+    const comp = this.store.get(compId, 'component');
+    if (!comp || !place) return;
+    const pins = new Map(this.store.all('pad').filter((p) => p.data.comp === compId).map((p) => [p.data.pin, p]));
+    this.store.transact((w) => {
+      w.put({ ...comp, data: { ...comp.data, place } });
+      for (const lp of localPins(comp.data.footprint)) {
+        const [x, y] = pinWorld(place, lp.u, lp.v);
+        const old = pins.get(lp.pin);
+        if (old) w.put({ ...old, data: { ...old.data, x: +x.toFixed(1), y: +y.toFixed(1) } });
+      }
+    });
+  }
+
+  /* ----- ネット割当 ----- */
+  private assignClick(hit: Hit | null) {
+    if (!hit) return;
+    if (!this.selNet) { this.toast('先に右の一覧でネットを選んでください'); return; }
+    const e = hit.ent;
+    if (e.kind === 'component' || e.kind === 'net' || e.kind === 'photo') return;
+    const cur = netOf(e);
+    this.store.transact((w) => {
+      if (cur && cur !== this.selNet) {
+        const a = this.store.get(cur, 'net');
+        if (confirm(`「${a?.data.name}」ごと統合しますか？（キャンセルでこれだけ移す）`)) { mergeNets(this.store, w, this.selNet!, cur); return; }
+      }
+      w.put(withNet(e, this.selNet));
+      pruneEmptyNets(this.store, w);
+    });
+  }
+
+  /* ----- 写真の位置合わせ ----- */
+  private alignClick(w: Pt, hit: Hit | null) {
+    const ph = this.activePhoto ? this.store.get(this.activePhoto, 'photo') : undefined;
+    if (!ph) { this.toast('左の一覧で位置合わせする写真を選んでください'); return; }
+    if (!this.alignPend) {
+      this.alignPend = hit && hit.kind === 'node' ? hit.pt : w;
+      if (this.solo !== ph.id) this.setSolo(ph.id);
+    } else {
+      const px = G.apply(G.inv(ph.data.H), w[0], w[1]);
+      const pairs = [...ph.data.pairs, { world: this.alignPend, px }];
+      this.alignPend = null;
+      this.updatePhoto(ph, { pairs });
+    }
+    this.request(); this.emitUi();
+  }
+
+  updatePhoto(ph: Ent<'photo'>, patch: Partial<Ent<'photo'>['data']>, refit = true) {
+    const data = { ...ph.data, ...patch };
+    if (refit && data.pairs.length >= 2) {
+      const H = G.fitTransform(data.pairs.map((p) => p.px), data.pairs.map((p) => p.world), data.alignMode, data.mirrored);
+      if (H) data.H = H;
+    }
+    this.store.transact((w) => w.put({ ...ph, data }));
+  }
+
+  nudgePhoto(t: number[]) {
+    const ph = this.activePhoto ? this.store.get(this.activePhoto, 'photo') : undefined;
+    if (!ph) return;
+    const r = this.root.getBoundingClientRect();
+    const c = this.s2w(r.width / 2, r.height / 2);
+    this.updatePhoto(ph, { H: G.normalize(G.mul(G.about(c, t), ph.data.H)) }, false);
+  }
+
+  /* ----- 共通 ----- */
+  setTool(t: Tool) {
+    if (this.trace && t !== 'trace') this.finishTrace(null);
+    if (t !== 'component') this.comp = null;
+    if (t !== 'link') this.linkStart = null;
+    this.tool = t;
+    this.alignPend = null;
+    this.snap = null;
+    this.request(); this.emitUi();
+  }
+
+  cancel() {
+    if (this.trace) this.trace = null;
+    else if (this.linkStart) this.linkStart = null;
+    else if (this.comp) { if (this.comp.clicks.length) this.comp.clicks.pop(); else this.comp = null; }
+    else if (this.alignPend) this.alignPend = null;
+    else { this.sel = null; this.selNet = null; }
+    this.request(); this.emitUi();
+  }
+  backstep() {
+    if (this.trace) { this.trace.pts.pop(); if (!this.trace.pts.length) this.trace = null; }
+    else if (this.comp?.clicks.length) this.comp.clicks.pop();
+    this.request(); this.emitUi();
+  }
+
+  deleteSelected() {
+    const id = this.sel;
+    if (!id || this.readonly) return;
+    const e = this.store.get(id);
+    if (!e) return;
+    this.store.transact((w) => {
+      if (e.kind === 'component') for (const p of this.store.all('pad')) if (p.data.comp === id) w.remove(p.id);
+      for (const l of this.store.all('link')) if (l.data.a.ref === id || l.data.b.ref === id) w.remove(l.id);
+      w.remove(id);
+      pruneEmptyNets(this.store, w);
+    });
+    this.sel = null;
+    this.request(); this.emitUi();
+  }
+
+  zoomToNet(net: string) {
+    const pts: Pt[] = [];
+    for (const e of this.store.values()) {
+      if (netOf(e) !== net) continue;
+      if (e.kind === 'trace') pts.push(...e.data.pts);
+      else if (isNode(e)) pts.push([e.data.x, e.data.y]);
+      else if (e.kind === 'link') pts.push(endPos(this.store, e.data.a), endPos(this.store, e.data.b));
+    }
+    this.zoomTo(pts);
+  }
+
+  toast(msg: string) { this.message = msg; this.emitUi(); setTimeout(() => { if (this.message === msg) { this.message = ''; this.emitUi(); } }, 4000); }
+
+  cycleLayer() {
+    const ls = this.board.layers;
+    const i = ls.findIndex((l) => l.id === this.activeLayer);
+    this.activeLayer = ls[(i + 1) % ls.length].id;
+    this.request(); this.emitUi();
+  }
+
+  private onKey = (e: KeyboardEvent) => {
+    const t = e.target as HTMLElement;
+    if (t && t.closest('input,textarea,select,[contenteditable]')) return;
+    const k = e.key;
+    if ((e.metaKey || e.ctrlKey) && k.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? this.store.redo() : this.store.undo(); return; }
+    if (e.metaKey || e.ctrlKey) return;
+    if (this.tool === 'align' && this.activePhoto && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', '[', ']', '-', '='].includes(k)) {
+      e.preventDefault();
+      const st = (e.shiftKey ? 20 : 2) / this.view.s, a = ((e.shiftKey ? 2 : 0.2) * Math.PI) / 180;
+      const T: Record<string, number[]> = {
+        ArrowLeft: G.translate(-st, 0), ArrowRight: G.translate(st, 0), ArrowUp: G.translate(0, -st), ArrowDown: G.translate(0, st),
+        '[': G.rotate(-a), ']': G.rotate(a), '-': G.scale(e.shiftKey ? 0.95 : 0.995), '=': G.scale(e.shiftKey ? 1.05 : 1.005),
+      };
+      this.nudgePhoto(T[k]);
+      return;
+    }
+    if (k === ' ') {
+      e.preventDefault();
+      if (!e.repeat) { if (this.solo && this.prevSolo) this.setPeek(true); else { this.spaceDown = true; this.root.classList.add('pan'); } }
+      return;
+    }
+    if (k === 'Tab') { e.preventDefault(); this.cycleSolo(e.shiftKey ? -1 : 1); return; }
+    if (k === '`') { this.setSolo(null); return; }
+    if (k === 'Escape') { this.cancel(); return; }
+    if (k === 'Enter' && this.trace) { this.finishTrace(null); return; }
+    if (k === 'Backspace' && (this.trace || this.comp)) { e.preventDefault(); this.backstep(); return; }
+    if ((k === 'Delete' || k === 'Backspace') && this.sel) { e.preventDefault(); this.deleteSelected(); return; }
+    const map: Record<string, Tool> = { v: 'select', t: 'trace', a: 'via', p: 'pad', k: 'link', u: 'component', c: 'paint', n: 'assign', r: 'align' };
+    const tool = map[k.toLowerCase()];
+    if (tool) { if (tool === 'component' && !this.comp) this.emitUi(); this.setTool(tool); return; }
+    if (k.toLowerCase() === 'l') { this.cycleLayer(); return; }
+    if (k.toLowerCase() === 'f') { this.fit(); return; }
+    if (/^[0-9]$/.test(k)) { this.paintColor = TAG_COLORS[(+k + 9) % 10]; this.emitUi(); }
+  };
+  private onKeyUp = (e: KeyboardEvent) => {
+    if (e.key === ' ') { this.spaceDown = false; this.root.classList.remove('pan'); this.setPeek(false); }
+  };
+}
+
+export { TAG_COLORS };

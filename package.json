@@ -1,0 +1,17 @@
+{
+  "name": "pcb-tracer",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "app",
+    "api"
+  ],
+  "scripts": {
+    "build": "npm run build -w shared && npm run build -w app && npm run build -w api",
+    "test": "npm test -w shared && npm test -w api && npm test -w app",
+    "typecheck": "npm run typecheck -w shared && npm run typecheck -w api && npm run typecheck -w app",
+    "dev": "node scripts/dev.mjs",
+    "deploy": "npm run build && wrangler d1 migrations apply DB --remote && wrangler deploy"
+  }
+}

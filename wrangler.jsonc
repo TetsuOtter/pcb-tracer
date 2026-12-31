@@ -1,0 +1,39 @@
+// pcb-tracer の Worker。静的ファイル（app/dist）と API（/api/*・/auth/*）を 1 つの Worker で配る。
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "pcb-tracer",
+  "main": "api/src/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+
+  "assets": {
+    "directory": "app/dist",
+    "binding": "ASSETS",
+    // 画面のルーティングはクライアント側なので、知らないパスは index.html を返す。
+    "not_found_handling": "single-page-application",
+    // /api と /auth は静的ファイルより先に Worker に渡す（同名のファイルがあっても API を優先）。
+    "run_worker_first": ["/api/*", "/auth/*"]
+  },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "pcb-tracer",
+      // TODO: `npx wrangler d1 create pcb-tracer` が表示する database_id に置き換える（docs/infra.md）。
+      // ローカル（wrangler dev）はこの値のまま .wrangler/ に作られる。
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  "r2_buckets": [{ "binding": "PHOTOS", "bucket_name": "pcb-tracer-photos" }],
+
+  // 期限切れのセッションの掃除（1 日 1 回、UTC 18:00 = 日本時間 3:00）。
+  "triggers": { "crons": ["0 18 * * *"] }
+
+  // secrets（`npx wrangler secret put <名前>`。ここには書かない）:
+  //   GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET  GitHub OAuth App
+  //   SIGNING_KEY                             OAuth の state と写真 URL の署名鍵（32 バイト以上の乱数）
+  //   GITHUB_TOKEN                            任意。招待で GitHub API を引くときのレート制限を上げる
+  // DEV_AUTH は .dev.vars（wrangler dev だけが読む）にだけ書く。
+}
