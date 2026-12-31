@@ -4,7 +4,16 @@
 <meta charset="utf-8">
 <!-- ページ全体の拡大縮小はエディタのピンチ操作と取り合うので止める -->
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<!-- ホーム画面に追加（PWA）。状態バーは透過にして、上のバーの背景を状態バーの下まで伸ばす（safe-area-inset-top）。
+     不透過・既定のままだと、iPadOS は状態バーの下にぼかしを重ね、上のバーが少しぼやけて見える。 -->
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PCB Tracer">
+<meta name="theme-color" content="#1e2127">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-180.png">
 <title>PCB Tracer</title>
 </head>
 <body>

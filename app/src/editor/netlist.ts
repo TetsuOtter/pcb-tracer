@@ -3,7 +3,7 @@ import { CONFIDENCES } from '@pcb-tracer/shared';
 import type { AnyEnt, BoardStore, Ent } from '../data/board-store';
 import { newId } from '../data/ids';
 import { bridgeIslands, islands } from './connectivity';
-import { CONF_RANK, NET_COLORS, labelOf, netOf, splitLabel } from './model';
+import { CONF_RANK, labelOf, netOf, splitLabel } from './model';
 
 export interface NetlistRow {
   net: string;
@@ -100,7 +100,7 @@ export function importNetlist(store: BoardStore, boardName: string, rows: Netlis
       if (!pad) { res.unmatched.push(r); continue; }
       let net = byName.get(r.net);
       if (!net) {
-        net = { id: newId('n'), kind: 'net', data: { name: r.net, color: NET_COLORS[byName.size % NET_COLORS.length], conf: r.conf, note: '' } };
+        net = { id: newId('n'), kind: 'net', data: { name: r.net, color: '', conf: r.conf, note: '' } }; // 色は自動
         byName.set(r.net, net);
         res.netsCreated++;
         w.put(net);
